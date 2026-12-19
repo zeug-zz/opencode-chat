@@ -1079,16 +1079,38 @@ describe("restricted review native transport", () => {
     await provider.beginReview();
     await provider.createSession("role");
     await provider.promptStage("ses_owned", "packet", "prover");
-    let timeoutSignal: AbortSignal | undefined;
+    const messageListCalls = client.message.list.mock.calls.length;
+    let timeoutRequestSignal: AbortSignal | undefined;
     client.message.list.mockImplementationOnce((_input: unknown, options: { signal: AbortSignal }) => {
-      timeoutSignal = options.signal;
+      timeoutRequestSignal = options.signal;
       return new Promise((_resolve, reject) =>
         options.signal.addEventListener("abort", () => reject(options.signal.reason)),
       );
     });
-    const timed = provider.retrieveStageText("ses_owned", 25);
-    await expect(timed).resolves.toMatchObject({ ok: false, code: "timeout" });
-    expect(timeoutSignal?.aborted).toBe(true);
+    vi.useFakeTimers();
+    const timeoutController = new AbortController();
+    const timeoutFactory = vi.spyOn(AbortSignal, "timeout").mockImplementation((timeoutMs) => {
+      setTimeout(
+        () =>
+          timeoutController.abort(
+            Object.assign(new Error("Restricted review stage timed out."), { name: "TimeoutError" }),
+          ),
+        timeoutMs,
+      );
+      return timeoutController.signal;
+    });
+    try {
+      const timed = provider.retrieveStageText("ses_owned", 25);
+      expect(client.message.list).toHaveBeenCalledTimes(messageListCalls + 1);
+      expect(timeoutRequestSignal).toBeDefined();
+      expect(timeoutFactory).toHaveBeenCalledWith(25);
+      await vi.advanceTimersByTimeAsync(25);
+      await expect(timed).resolves.toMatchObject({ ok: false, code: "timeout" });
+      expect(timeoutRequestSignal?.aborted).toBe(true);
+    } finally {
+      timeoutFactory.mockRestore();
+      vi.useRealTimers();
+    }
 
     let requestSignal: AbortSignal | undefined;
     client.message.list.mockImplementationOnce((_input: unknown, options: { signal: AbortSignal }) => {
