@@ -238,6 +238,51 @@ describe("mapV2Messages", () => {
     expect(mapped.parts.filter((part) => part.type === "agent")).toHaveLength(1);
   });
 
+  it("maps stored inline text/plain file parts as attachments in history", () => {
+    const extractedText = "--- Attached file: report.pdf (extracted text) ---\nQuarterly results.";
+    const data = Buffer.from(extractedText, "utf8").toString("base64");
+    const [mapped] = mapV2Messages(
+      [
+        {
+          id: "inline-text-user",
+          type: "user",
+          time: { created: 100 },
+          text: "Summarize this document.",
+          files: [
+            {
+              data,
+              mime: "text/plain",
+              source: { type: "inline" },
+              name: "report.pdf.txt",
+              description: "Extracted text from report.pdf",
+            },
+          ],
+        } satisfies SessionMessageUser,
+      ],
+      "session-1",
+    );
+
+    expect(mapped.parts).toEqual([
+      {
+        id: "v2:text:inline-text-user:0",
+        sessionID: "session-1",
+        messageID: "inline-text-user",
+        type: "text",
+        text: "Summarize this document.",
+      },
+      {
+        id: "v2:file:inline-text-user:0",
+        sessionID: "session-1",
+        messageID: "inline-text-user",
+        type: "file",
+        url: `data:text/plain;base64,${data}`,
+        filename: "report.pdf.txt",
+        mime: "text/plain",
+        description: "Extracted text from report.pdf",
+      },
+    ]);
+  });
+
   it("maps assistant snapshots, stream-compatible text/reasoning IDs, and existing tool states", () => {
     const [mapped] = mapV2Messages([assistant], "session-1");
     expect(mapped.info).toMatchObject({
@@ -1523,7 +1568,12 @@ describe("mapProviders", () => {
         modelID: "m1",
         name: "Model 1",
         limit: { context: 100, output: 20 },
-        capabilities: { input: ["text", "image"], output: ["text", "reasoning"], tools: true, temperature: true },
+        capabilities: {
+          input: ["text", "image", "pdf"],
+          output: ["text", "reasoning"],
+          tools: true,
+          temperature: true,
+        },
         cost: [
           { tier: { type: "context", size: 1000 }, input: 90, output: 90, cache: { read: 90, write: 90 } },
           { input: 1, output: 2, cache: { read: 3, write: 4 } },
@@ -1555,6 +1605,7 @@ describe("mapProviders", () => {
             limit: { context: 100, output: 20 },
             status: "active",
             attachment: true,
+            inputModalities: ["text", "image", "pdf"],
             reasoning: true,
             temperature: true,
             tool_call: true,

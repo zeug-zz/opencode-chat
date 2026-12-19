@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ReasoningReviewRuntime } from "@opencode-chat/core";
+import type { MemoryRetentionPolicy, ReasoningReviewRuntime } from "@opencode-chat/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveOpenCodePaths, resolveRuntimeCachePaths } from "../chat-sandbox-policy";
 import { classifyConnectError } from "../connect-error";
@@ -33,7 +33,7 @@ const mockStopForReconnect = vi.fn().mockResolvedValue(undefined);
 const mockUpdateLaunchConfiguration = vi.fn();
 const mockSandboxSupported = vi.hoisted(() => vi.fn().mockReturnValue(true));
 const mockResolveNonoBackend = vi.hoisted(() => vi.fn());
-const mockDiscoverNonoProfiles = vi.hoisted(() => vi.fn().mockResolvedValue([]));
+const mockDiscoverNonoProfiles = vi.hoisted(() => vi.fn().mockResolvedValue({ profiles: [] }));
 const mockNonoProfileUpdate = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mockAgentLaunchConfigurations: unknown[] = [];
 type MockAgentDiagnosticSink = (level: "info" | "warn" | "error", message: string) => void;
@@ -53,6 +53,11 @@ const mockResolveScribeContextPlugin = vi.hoisted(() =>
   vi.fn().mockResolvedValue({ available: true, sourcePath: "/ext/dist/scribe-context-plugin" }),
 );
 const mockGetToolIds = vi.hoisted(() => vi.fn().mockResolvedValue([]));
+let mockMemoryRetentionPolicy: MemoryRetentionPolicy = {
+  enabled: true,
+  requireConfirmation: true,
+  automaticSessionRetention: true,
+};
 const mockListSessions = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 const mockDeleteSession = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mockCreateRestrictedReviewProviderForNativeDefault = vi.hoisted(() => vi.fn());
@@ -176,6 +181,7 @@ type InjectedChatViewOptions = {
   initialAppPaths?: { config: string; state: string; directory: string };
   onAgentConnected?: () => void;
   onAgentUnavailable?: () => void;
+  onChatMcpPrefsChanged?: () => Promise<void>;
   setChatSandboxSettings?: (settings: { mode: "inherit" | "on" | "off"; allowNetwork: boolean }) => Promise<unknown>;
   reasoningReviewController?: RuntimeReportingReasoningReviewController;
   getReasoningReviewController?: () => IReasoningReviewController | undefined;
@@ -316,6 +322,11 @@ describe("extension", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockMemoryRetentionPolicy = {
+      enabled: true,
+      requireConfirmation: true,
+      automaticSessionRetention: true,
+    };
     configurationListener = undefined;
     configurationListenerDispose.mockClear();
     mockConnect.mockResolvedValue(undefined);
@@ -324,7 +335,7 @@ describe("extension", () => {
     mockResolveNonoBackend.mockImplementation((enabled: boolean) =>
       Promise.resolve({ backend: enabled ? "vscode" : "sdk", diagnostic: enabled ? "preflight-failed" : "disabled" }),
     );
-    mockDiscoverNonoProfiles.mockResolvedValue([]);
+    mockDiscoverNonoProfiles.mockResolvedValue({ profiles: [] });
     mockNonoProfileUpdate.mockClear();
     mockAgentLaunchConfigurations.length = 0;
     mockAgentDiagnosticSinks.length = 0;
@@ -457,6 +468,14 @@ describe("extension", () => {
         role,
         contextNumber: role === "prover" ? 1 : 2,
       }),
+    }));
+    vi.doMock("../memory-retention-settings", async () => ({
+      ...(await vi.importActual<typeof import("../memory-retention-settings")>("../memory-retention-settings")),
+      DEFAULT_MEMORY_RETENTION_SETTINGS: {
+        policy: mockMemoryRetentionPolicy,
+        managed: false,
+        invalid: false,
+      },
     }));
     vi.doMock("@vscode/sandbox-runtime", () => ({
       SandboxManager: { isSupportedPlatform: mockSandboxSupported },
@@ -614,6 +633,52 @@ describe("extension", () => {
       expect(mockNonoProfileUpdate).not.toHaveBeenCalled();
     });
 
+    it("reconnects through the sandbox controller with the stored MCP preference map", async () => {
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+      expect(latestLaunchConfiguration()).toMatchObject({ mcpPrefs: { selected: true } });
+
+      const reconnectForMcpPrefs = injectedChatViewOptions().onChatMcpPrefsChanged;
+      expect(reconnectForMcpPrefs).toBeTypeOf("function");
+      mockStopForReconnect.mockClear();
+      mockConnect.mockClear();
+      mockUpdateLaunchConfiguration.mockClear();
+
+      await reconnectForMcpPrefs?.();
+
+      expect(mockStopForReconnect).toHaveBeenCalledOnce();
+      expect(mockConnect).toHaveBeenCalledOnce();
+      expect(mockUpdateLaunchConfiguration).toHaveBeenCalledOnce();
+      expect(mockUpdateLaunchConfiguration.mock.calls[0]?.[0]).toMatchObject({
+        mcpPrefs: { selected: true },
+      });
+    });
+
+    it("serializes an MCP preference reconnect behind a panel sandbox update", async () => {
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+      const options = injectedChatViewOptions();
+      const reconnectForMcpPrefs = options.onChatMcpPrefsChanged;
+      const applySandboxSettings = options.setChatSandboxSettings;
+      expect(reconnectForMcpPrefs).toBeTypeOf("function");
+      expect(applySandboxSettings).toBeTypeOf("function");
+
+      const firstConnect = deferred<void>();
+      mockStopForReconnect.mockClear();
+      mockConnect.mockClear();
+      mockConnect.mockImplementationOnce(() => firstConnect.promise);
+      const panelUpdate = applySandboxSettings?.({ mode: "on", allowNetwork: true });
+      await vi.waitFor(() => expect(mockConnect).toHaveBeenCalledOnce());
+
+      const mcpUpdate = reconnectForMcpPrefs?.();
+      expect(mockStopForReconnect).toHaveBeenCalledOnce();
+      firstConnect.resolve();
+      await Promise.all([panelUpdate, mcpUpdate]);
+
+      expect(mockStopForReconnect).toHaveBeenCalledTimes(2);
+      expect(mockConnect).toHaveBeenCalledTimes(2);
+    });
+
     it("keeps Chat available and omits the plugin overlay when verification fails", async () => {
       mockEffectiveConfig = { plugins: ["inherited-plugin"] };
       mockResolveScribeContextPlugin.mockResolvedValue({
@@ -630,7 +695,7 @@ describe("extension", () => {
     });
 
     it("offers the native default and custom profiles without blocking activation", async () => {
-      mockDiscoverNonoProfiles.mockResolvedValue(["opencode-local"]);
+      mockDiscoverNonoProfiles.mockResolvedValue({ profiles: ["opencode-local"] });
       vi.mocked(vscode.window.showQuickPick).mockResolvedValue({
         label: "opencode-local",
         value: "opencode-local",
@@ -670,12 +735,36 @@ describe("extension", () => {
     });
 
     it("does not prompt when no custom profile is discovered", async () => {
-      mockDiscoverNonoProfiles.mockResolvedValue([]);
+      mockDiscoverNonoProfiles.mockResolvedValue({ profiles: [] });
 
       const ext = await importExtension();
       await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
 
       expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+    });
+
+    it("logs a bounded profile-list output-limit diagnostic without exposing truncated names", async () => {
+      mockDiscoverNonoProfiles.mockResolvedValue({
+        profiles: [],
+        diagnostic: "preflight-output-limit",
+      });
+      vi.mocked(vscode.workspace.getConfiguration).mockImplementation(
+        (section?: string) =>
+          ({
+            get: vi.fn((key: string) => {
+              if (section === "opencode-chat" && key === "chatSandbox.mode") return "on";
+              return undefined;
+            }),
+            inspect: vi.fn(() => undefined),
+            update: mockNonoProfileUpdate,
+          }) as never,
+      );
+
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+
+      expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+      expect(outputChannelText()).toContain("nono profile discovery preflight=preflight-output-limit");
     });
 
     it("injects the unavailable fallback behind the bounded dormant runtime status", async () => {
@@ -965,6 +1054,151 @@ describe("extension", () => {
         expect.objectContaining({
           hindsightCompanionIntegration: expect.objectContaining({ toolPatterns: ["hindsight_ingest_document"] }),
         }),
+      );
+    });
+
+    it.each([
+      [
+        "both retention settings disabled",
+        { enabled: false, requireConfirmation: true, automaticSessionRetention: false },
+      ],
+      ["explicit retention disabled", { enabled: false, requireConfirmation: true, automaticSessionRetention: true }],
+      ["automatic retention disabled", { enabled: true, requireConfirmation: true, automaticSessionRetention: false }],
+    ] as const)("builds recall preflight independently of %s", async (_label, policy) => {
+      mockMemoryRetentionPolicy = { ...policy };
+      mockEffectiveConfig = { plugins: ["@vectorize-io/hindsight-coding-agents"] };
+      mockResolveHindsightPlugin.mockResolvedValue(mockHindsightResolution);
+      const recallToolIds = [
+        { id: "hindsight_search_knowledge_pages" },
+        { id: "hindsight_list_knowledge_pages" },
+        { id: "hindsight_read_knowledge_page" },
+      ];
+      mockGetToolIds.mockResolvedValue(recallToolIds);
+      mockDetectMemoryProvider.mockResolvedValueOnce({
+        id: "hindsight",
+        displayName: "Hindsight",
+        state: "available",
+        capabilities: { retain: false, recall: true, reflect: false, automaticSessionRetention: false },
+      });
+
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+
+      expect(mockAgentLaunchConfigurations[0]).toMatchObject({
+        hindsightCompanionIntegration: {
+          pluginReference: "@vectorize-io/hindsight-coding-agents",
+          toolPatterns: [],
+          automaticSessionRetention: false,
+          environment: { HINDSIGHT_DISABLE_HOOKS: "1" },
+        },
+      });
+      expect(mockGetToolIds).toHaveBeenCalledOnce();
+      expect(mockGetToolIds).toHaveResolvedWith(recallToolIds);
+      expect(mockUpdateLaunchConfiguration).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hindsightCompanionIntegration: expect.objectContaining({
+            toolPatterns: [
+              "hindsight_search_knowledge_pages",
+              "hindsight_list_knowledge_pages",
+              "hindsight_read_knowledge_page",
+            ],
+          }),
+        }),
+      );
+      const finalIntegration = (
+        mockUpdateLaunchConfiguration.mock.calls.at(-1)?.[0] as {
+          hindsightCompanionIntegration?: { toolPatterns?: readonly string[] };
+        }
+      )?.hindsightCompanionIntegration;
+      expect(finalIntegration?.toolPatterns).not.toContain("hindsight_ingest_document");
+      expect(finalIntegration?.toolPatterns).not.toContain("hindsight_*");
+      expect(mockConnect).toHaveBeenCalledTimes(2);
+    });
+
+    it("rebuilds recall integration after a sandbox reconnect when retention is disabled", async () => {
+      mockMemoryRetentionPolicy = {
+        enabled: false,
+        requireConfirmation: true,
+        automaticSessionRetention: false,
+      };
+      mockEffectiveConfig = { plugins: ["@vectorize-io/hindsight-coding-agents"] };
+      mockResolveHindsightPlugin.mockResolvedValue(mockHindsightResolution);
+      const recallToolIds = [
+        { id: "hindsight_search_knowledge_pages" },
+        { id: "hindsight_list_knowledge_pages" },
+        { id: "hindsight_read_knowledge_page" },
+      ];
+      mockGetToolIds.mockResolvedValue(recallToolIds);
+      mockDetectMemoryProvider.mockResolvedValue({
+        id: "hindsight",
+        displayName: "Hindsight",
+        state: "available",
+        capabilities: { retain: false, recall: true, reflect: false, automaticSessionRetention: false },
+      });
+      let mode: "off" | "on" = "off";
+      vi.mocked(vscode.workspace.getConfiguration).mockImplementation(
+        (section?: string) =>
+          ({
+            get: vi.fn((key: string) => {
+              if (section === "opencode-chat" && key === "chatSandbox.mode") return mode;
+              if (section === "opencode-chat" && key === "chatSandbox.allowNetwork") return true;
+              if (section === "chat.agent.sandbox" && key === "enabled") return "off";
+              return undefined;
+            }),
+            inspect: vi.fn(() => undefined),
+            update: mockNonoProfileUpdate,
+          }) as never,
+      );
+
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+      const setChatSandboxSettings = injectedChatViewOptions().setChatSandboxSettings;
+      expect(setChatSandboxSettings).toBeTypeOf("function");
+      mode = "on";
+      await setChatSandboxSettings?.({ mode: "on", allowNetwork: true });
+
+      expect(mockGetToolIds).toHaveBeenCalledTimes(2);
+      expect(mockUpdateLaunchConfiguration).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hindsightCompanionIntegration: expect.objectContaining({
+            toolPatterns: [
+              "hindsight_search_knowledge_pages",
+              "hindsight_list_knowledge_pages",
+              "hindsight_read_knowledge_page",
+            ],
+            environment: { HINDSIGHT_DISABLE_HOOKS: "1" },
+          }),
+        }),
+      );
+      const reconnectIntegration = (
+        mockUpdateLaunchConfiguration.mock.calls.at(-1)?.[0] as {
+          hindsightCompanionIntegration?: { toolPatterns?: readonly string[] };
+        }
+      )?.hindsightCompanionIntegration;
+      expect(reconnectIntegration?.toolPatterns).not.toContain("hindsight_ingest_document");
+      expect(mockPublishedSandboxStatuses.at(-1)).toMatchObject({ enabled: true, applying: false, mode: "on" });
+    });
+
+    it("withholds Hindsight permissions when one exact recall tool is missing", async () => {
+      mockEffectiveConfig = { plugins: ["@vectorize-io/hindsight-coding-agents"] };
+      mockResolveHindsightPlugin.mockResolvedValue(mockHindsightResolution);
+      mockGetToolIds.mockResolvedValue([
+        { id: "hindsight_search_knowledge_pages" },
+        { id: "hindsight_list_knowledge_pages" },
+      ]);
+      mockDetectMemoryProvider.mockResolvedValueOnce({
+        id: "hindsight",
+        displayName: "Hindsight",
+        state: "available",
+        capabilities: { retain: false, recall: true, reflect: false, automaticSessionRetention: false },
+      });
+
+      const ext = await importExtension();
+      await ext.activate({ extensionUri: { fsPath: "/ext" }, subscriptions: [] } as never);
+
+      expect(mockGetToolIds).toHaveBeenCalledOnce();
+      expect(mockUpdateLaunchConfiguration).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ hindsightCompanionIntegration: expect.anything() }),
       );
     });
 
@@ -2169,7 +2403,7 @@ describe("extension", () => {
 
     it("keeps failed reconnects unavailable and clears the failure after the same-backend reconnect succeeds", async () => {
       const rootFailure =
-        "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0; update OpenCode or Scribe.";
+        "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.5.0 and <3.0.0; update OpenCode or Scribe.";
       mockConnect
         .mockRejectedValueOnce(new Error(rootFailure))
         .mockRejectedValueOnce(new Error("authorization=reconnect-secret"))
@@ -3448,7 +3682,7 @@ describe("extension", () => {
 
     it("publishes the bounded safe V2 startup failure even when Chat sandboxing is off", async () => {
       const rootFailure =
-        "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0; update OpenCode or Scribe.";
+        "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.5.0 and <3.0.0; update OpenCode or Scribe.";
       mockConnect.mockRejectedValueOnce(new Error(rootFailure));
       vi.mocked(vscode.workspace.getConfiguration).mockImplementation(
         (section?: string) =>

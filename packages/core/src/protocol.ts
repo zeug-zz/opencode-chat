@@ -12,6 +12,7 @@ import type {
   AgentInfo,
   AllProvidersData,
   AppPaths,
+  AttachmentReadFailureReason,
   BundledCommandInvocation,
   BundledResourceMetadata,
   ChatMessageWithParts,
@@ -243,6 +244,12 @@ export type HostToUIMessage =
       allProviders: AllProvidersData;
       default: Record<string, string>;
       configModel?: string;
+      workspaceModel?: string;
+    }
+  | {
+      type: "attachmentReadFailed";
+      fileName: string;
+      reason: AttachmentReadFailureReason;
     }
   | {
       type: "modelUpdated";

@@ -36,9 +36,10 @@ The OpenCode Scribe extension launches an extension-owned OpenCode server with a
 (`packages/agents/opencode/src/opencode-agent.ts`). Scout's config overlay denies edit and bash, and
 denies task targets with wildcard default-deny except for the exact `chat-research-worker`,
 `chat-reasoning-critic`, and `chat-reasoning-verifier` targets. The read-only worker runs in
-`subagent` mode with explicit wildcard tool denial. It may use only the reviewed research MCP
-permission prefixes `firecrawl_*`, `context-mode_*`, and `paper-search_*`, and only when the
-corresponding server is enabled through the existing Chat MCP preferences. The two hidden reasoning
+`subagent` mode with explicit wildcard tool denial. MCP tool permissions for Scout, the worker, and
+Write follow the servers selected in the Chat Gear preferences; each selected server grants its
+normalized namespace, while `ctx_*` remains a standing allowance for native Context Mode plugin
+tools. The two hidden reasoning
 subagents are tool-less, deny-only agents with an explicit `execute` denial and fixed JSON schemas
 that bound the requested item and field sizes; each is limited to one on-demand call per active Scout
 turn. Write receives neither target.
@@ -46,9 +47,9 @@ However:
 
 - **MCP servers remain untrusted.** Local MCP processes launched by the sandboxed server
   inherit its process, filesystem, and network restrictions; remote MCPs follow the network
-  policy. If you connect MCP servers with command execution capabilities (e.g., aws-mcp-server),
-  the agent may invoke tools on those servers. The July 2026 threat landscape includes active
-  command injection CVEs in MCP tooling (CVSS 9.8).
+  policy. Selected tools run with their server's own capabilities: ticking a server that can write
+  files or run commands (for example, a filesystem MCP) gives Scout and the worker that ability
+  through the MCP, outside Scribe's native edit/Bash denials. Tick only servers trusted for research.
 - **Treat MCP server input as untrusted.** Verify tool permissions on all connected MCP servers.
 - **The Scout read-only overlay is defense-in-depth**, not a sandbox. It limits the Scout
   agent itself; downstream tool execution through MCP servers is the user's responsibility.
@@ -58,9 +59,9 @@ Scout cannot delegate to arbitrary or user-defined agents, including agents mere
 high-stakes arguments; the critic identifies bounded objections, and the verifier checks specific
 critic objections. Each may run in the background, but Scout must wait for completion before relying
 on a result. The injected worker cannot edit, use Bash or shell execution, invoke `task` recursively,
-perform coding or package operations, control a terminal, or use unknown or unapproved MCP tools. An
-enabled MCP remains a downstream untrusted trust boundary and does not make its tools safe or grant
-them generally to Chat agents.
+perform coding or package operations, control a terminal, or use MCP tools from servers not selected
+in Chat Gear. Selected MCP tools are downstream untrusted capabilities and may exceed native role
+denials; users should select only servers they trust for research roles.
 
 The critic/verifier JSON schemas are included in their fixed system instructions with a two-step
 limit, explicit item/string bounds, and no-extra-fields requirement. OpenCode 2.1.4 exposes no

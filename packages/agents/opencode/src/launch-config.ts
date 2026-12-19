@@ -78,6 +78,8 @@ export type OpenCodeLaunchConfiguration = {
   /** Host-composed native MCP config fragment, serialized only for the child. */
   mcpOverlay?: { mcp: Record<string, unknown> };
   mcpTransport?: Readonly<Record<string, import("./mcp-inventory").McpTransport>>;
+  /** Workspace-scoped Chat MCP selections used to compose role permissions. */
+  mcpPrefs?: Readonly<Record<string, boolean>>;
   guidanceOverlay?: OpenCodeGuidanceOverlay;
   hindsightCompanionIntegration?: HindsightCompanionIntegration;
   memoryRetentionPolicy?: MemoryRetentionPolicy;

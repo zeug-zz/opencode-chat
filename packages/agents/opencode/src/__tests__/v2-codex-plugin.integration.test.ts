@@ -460,7 +460,7 @@ function strictPass(value: unknown): value is Manifest {
     value.sourceCommit === sourceCommit &&
     value.sourceCommitMeaning === "inspected-release-tag" &&
     value.sandboxMode === "off" &&
-    value.clientPackage === "@opencode/client@2.1.0" &&
+    value.clientPackage === "@opencode/client@2.6.3" &&
     typeof value.executablePath === "string" &&
     value.executableSha256 === executableHash &&
     typeof value.ownedPID === "number" &&
@@ -521,7 +521,7 @@ function strictManifestFixture(): Manifest {
     sandboxMode: "off",
     executablePath: "/fixture/opencode",
     executableSha256: executableHash,
-    clientPackage: "@opencode/client@2.1.0",
+    clientPackage: "@opencode/client@2.6.3",
     ownedPID: 42,
     fixtureRoot: `${evidencePrefix}fixture`,
     statePath: `${evidencePrefix}fixture/state`,
@@ -963,7 +963,7 @@ describe("native V2 delivered Codex plugin fixture tooling", () => {
       const metadata = JSON.parse(
         await readFile(resolve(root, "packages/agents/opencode/node_modules/@opencode/client/package.json"), "utf8"),
       ) as Record<string, unknown>;
-      checks.clientMetadataPinned = metadata.name === "@opencode/client" && metadata.version === "2.1.0";
+      checks.clientMetadataPinned = metadata.name === "@opencode/client" && metadata.version === "2.6.3";
       manifest.clientPackage =
         typeof metadata.name === "string" && typeof metadata.version === "string"
           ? `${metadata.name}@${metadata.version}`

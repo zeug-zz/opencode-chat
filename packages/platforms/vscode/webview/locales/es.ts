@@ -43,6 +43,18 @@ export const es: LocaleSchema = {
   "message.copyMarkdown": "Copiar Markdown",
   "message.moreActions": "More actions",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "no se pudo leer el documento",
+      "no-text": "no se encontró texto extraíble",
+      "too-large": "el archivo supera el límite de 20 MiB",
+      "too-long": "el texto extraído supera el límite de 500.000 caracteres",
+      timeout: "se agotó el tiempo de extracción de texto",
+    };
+    return `No se pudo leer el archivo adjunto "${fileName}": ${details[reason]}.`;
+  },
+  "attachment.dismiss": "Cerrar",
+
   // MessagesArea
   "checkpoint.revertTitle": "Revertir a este punto",
   "checkpoint.retryFromHere": "Reintentar desde aquí",

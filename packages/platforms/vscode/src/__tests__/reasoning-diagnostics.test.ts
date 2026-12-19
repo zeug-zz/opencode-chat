@@ -33,6 +33,20 @@ describe("reasoning diagnostics", () => {
     expect(message).not.toMatch(/private|provider\/|secret/u);
   });
 
+  it("logs the one-shot catalog retry with its fixed provider outcome", () => {
+    const sink = vi.fn();
+    const report = createReasoningDiagnosticReporter(sink);
+
+    report({
+      stage: "provider",
+      outcome: "retry-after-catalog",
+      model: "provider/private-model",
+      path: "/private/workspace",
+    });
+
+    expect(sink).toHaveBeenCalledWith("info", "[OpenCode Scribe reasoning] stage=provider outcome=retry-after-catalog");
+  });
+
   it("accepts fixed pending-confirmation outcomes and ignores arbitrary error details", () => {
     const sink = vi.fn();
     const report = createReasoningDiagnosticReporter(sink);

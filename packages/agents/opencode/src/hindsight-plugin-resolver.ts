@@ -87,6 +87,29 @@ function parseJsonc(source: string): Record<string, unknown> | undefined {
   }
 }
 
+function normalizeConfigModel(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (isRecord(value) && typeof value.providerID === "string" && typeof value.model === "string") {
+    if (value.providerID.length > 0 && value.model.length > 0) return `${value.providerID}/${value.model}`;
+  }
+  return undefined;
+}
+
+/** Reads the configured global model without executing any config entries. */
+export function readGlobalConfigModel(configDir: string): string | undefined {
+  for (const name of ["opencode.jsonc", "opencode.json"]) {
+    try {
+      const config = parseJsonc(readFileSync(join(configDir, name), "utf8"));
+      if (!config) continue;
+      const model = normalizeConfigModel(config.model);
+      if (model !== undefined) return model;
+    } catch {
+      // Missing and unreadable optional config files do not prevent fallback.
+    }
+  }
+  return undefined;
+}
+
 function removeTrailingCommas(source: string): string {
   let result = "";
   let inString = false;

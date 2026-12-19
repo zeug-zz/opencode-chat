@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@opencode-chat/core": "workspace:*",
-    "@opencode/client": "2.1.0",
+    "@opencode/client": "2.6.3",
     "@vscode/sandbox-runtime": "0.0.1"
   },
   "devDependencies": {

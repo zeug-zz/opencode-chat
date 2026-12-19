@@ -4,10 +4,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { configFileContents } = vi.hoisted(() => ({ configFileContents: new Map<string, string>() }));
+
 vi.mock("node:fs", () => ({
   readFileSync: vi.fn((filePath: string) => {
     if (filePath.endsWith("CHAT_SYSTEM.md")) return "chat prompt";
     if (filePath.endsWith("WRITE_SYSTEM.md")) return "write prompt";
+    const configContent = configFileContents.get(filePath);
+    if (configContent !== undefined) return configContent;
     throw new Error("ENOENT");
   }),
 }));
@@ -40,14 +44,17 @@ import type {
   IAgent,
   IPlatformServices,
   MemoryProviderStatus,
+  ProviderInfo,
   ReasoningReviewRuntime,
   ReasoningReviewSummary,
   ToolPart,
 } from "@opencode-chat/core";
 import * as vscode from "vscode";
 import type { ChatMcpPrefs, ChatMcpPrefsStore } from "../chat-mcp-prefs";
+import type { ChatModelPreference, ChatModelPrefsStore } from "../chat-model-prefs";
 import type { ReasoningReviewPreferenceSeam } from "../chat-view-provider";
 import { ChatViewProvider, MEMORY_RETENTION_CONFIRMATION_TTL_MS } from "../chat-view-provider";
+import { DocumentAttachmentExtractionError } from "../document-attachment-policy";
 import { createAdversarialReviewSeam } from "../vibefeld/adversarial-review-seam";
 import { createClaimProjectionSeam } from "../vibefeld/claim-projection-seam";
 import { createCompletedAnswerClaimMapper } from "../vibefeld/completed-answer-claim-mapper";
@@ -230,6 +237,7 @@ function createMockPlatformServices(): {
 function createMockWebviewView() {
   const postMessage = vi.fn();
   let messageHandler: ((message: unknown) => void) | undefined;
+  let disposeHandler: (() => void) | undefined;
 
   const webview = {
     postMessage,
@@ -251,7 +259,10 @@ function createMockWebviewView() {
     description: undefined,
     badge: undefined,
     visible: true,
-    onDidDispose: vi.fn(),
+    onDidDispose: vi.fn((handler: () => void) => {
+      disposeHandler = handler;
+      return { dispose: vi.fn() };
+    }),
     onDidChangeVisibility: vi.fn(),
     show: vi.fn(),
   };
@@ -264,7 +275,11 @@ function createMockWebviewView() {
     return new Promise((r) => setTimeout(r, 0));
   }
 
-  return { webviewView, webview, postMessage, sendMessage };
+  function disposeView(): void {
+    disposeHandler?.();
+  }
+
+  return { webviewView, webview, postMessage, sendMessage, disposeView };
 }
 
 // --- Helper: Provider を resolveWebviewView して返す ---
@@ -323,6 +338,8 @@ function setupProviderWithHostOptions(
     agentAvailable?: boolean;
     onAgentConnected?: () => void;
     onAgentUnavailable?: () => void;
+    onCatalogRetryOpportunity?: () => void;
+    onChatMcpPrefsChanged?: () => Promise<void>;
     getReasoningReviewController?: () => IReasoningReviewController | undefined;
     getReasoningRuntime?: () => ReasoningReviewRuntime | undefined;
     getReasoningAssistAdapter?: () => ReasoningAssistRestrictedReviewAdapter | undefined;
@@ -330,6 +347,9 @@ function setupProviderWithHostOptions(
     reasoningDiagnostics?: ReasoningDiagnosticReporter;
     reasoningDiagnosticNow?: () => number;
     setChatSandboxSettings?: (settings: ChatSandboxSettings) => Promise<ChatSandboxStatus>;
+    chatMcpPrefs?: ChatMcpPrefsStore;
+    chatModelPrefs?: ChatModelPrefsStore;
+    documentAttachmentTextExtractor?: (workspacePath: string, filePath: string) => Promise<string>;
   },
 ) {
   const extensionUri = { fsPath: "/ext" };
@@ -349,6 +369,7 @@ describe("ChatViewProvider", () => {
 
   beforeEach(() => {
     mockAgent = createMockAgent();
+    configFileContents.clear();
     vi.clearAllMocks();
     vi.mocked(vscode.window).activeTextEditor = undefined;
     setActiveTab(undefined);
@@ -420,6 +441,153 @@ describe("ChatViewProvider", () => {
       setupProvider(mockAgent);
 
       expect(mockAgent.onEvent).toHaveBeenCalled();
+    });
+
+    it("debounces catalog-change bursts into one private provider and agent refresh", async () => {
+      vi.useFakeTimers();
+      try {
+        const catalogProvider = {
+          id: "provider",
+          name: "Provider",
+          env: [],
+          models: { model: { id: "model", name: "Model", limit: { context: 100, output: 20 } } },
+        };
+        mockAgent.getProviders.mockResolvedValue({ providers: [catalogProvider], default: {} });
+        mockAgent.listAllProviders.mockResolvedValue({ all: [catalogProvider], default: {}, connected: [] });
+        let publishEvent: ((event: AgentEvent) => void) | undefined;
+        mockAgent.onEvent.mockImplementation((handler: (event: AgentEvent) => void) => {
+          publishEvent = handler;
+          return { dispose: vi.fn() };
+        });
+        const onCatalogRetryOpportunity = vi.fn();
+        const { postMessage } = setupProviderWithHostOptions(mockAgent, { onCatalogRetryOpportunity });
+        postMessage.mockClear();
+
+        const change: AgentEvent = { type: "catalog.changed", properties: {} };
+        publishEvent?.(change);
+        publishEvent?.(change);
+        publishEvent?.(change);
+
+        expect(onCatalogRetryOpportunity).toHaveBeenCalledTimes(3);
+        expect(mockAgent.getProviders).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(149);
+        expect(mockAgent.getProviders).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(mockAgent.getProviders).toHaveBeenCalledTimes(1);
+        expect(mockAgent.listAllProviders).toHaveBeenCalledTimes(1);
+        expect(mockAgent.getAgents).toHaveBeenCalledTimes(1);
+        expect(onCatalogRetryOpportunity).toHaveBeenCalledTimes(4);
+        expect(postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "providers",
+            providers: [catalogProvider],
+            allProviders: { all: [catalogProvider], default: {}, connected: [] },
+          }),
+        );
+        expect(postMessage).toHaveBeenCalledWith({ type: "agents", agents: [] });
+        expect(postMessage.mock.calls.some(([message]) => message.type === "event")).toBe(false);
+        expect(JSON.stringify(postMessage.mock.calls)).not.toContain("catalog.changed");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("notifies reasoning review only after a successful non-empty providers refresh", async () => {
+      const onCatalogRetryOpportunity = vi.fn();
+      const catalogProvider = {
+        id: "provider",
+        name: "Provider",
+        env: [],
+        models: { model: { id: "model", name: "Model", limit: { context: 100, output: 20 } } },
+      };
+      mockAgent.getProviders
+        .mockResolvedValueOnce({ providers: [], default: {} })
+        .mockResolvedValueOnce({ providers: [catalogProvider], default: {} });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, { onCatalogRetryOpportunity });
+
+      await sendMessage({ type: "getProviders" });
+      expect(onCatalogRetryOpportunity).not.toHaveBeenCalled();
+      await sendMessage({ type: "getProviders" });
+      expect(onCatalogRetryOpportunity).toHaveBeenCalledOnce();
+    });
+
+    it("uses a non-empty provider result as a retry opportunity if a secondary catalog read fails", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const catalogProvider = {
+        id: "provider",
+        name: "Provider",
+        env: [],
+        models: { model: { id: "model", name: "Model", limit: { context: 100, output: 20 } } },
+      };
+      mockAgent.getProviders.mockResolvedValue({ providers: [catalogProvider], default: {} });
+      mockAgent.listAllProviders.mockRejectedValue(new Error("secondary catalog unavailable"));
+      const onCatalogRetryOpportunity = vi.fn();
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, { onCatalogRetryOpportunity });
+
+      await sendMessage({ type: "getProviders" });
+
+      expect(onCatalogRetryOpportunity).toHaveBeenCalledOnce();
+    });
+
+    it("clears a pending catalog refresh when the view or provider is disposed", async () => {
+      vi.useFakeTimers();
+      try {
+        let publishViewEvent: ((event: AgentEvent) => void) | undefined;
+        mockAgent.onEvent.mockImplementation((handler: (event: AgentEvent) => void) => {
+          publishViewEvent = handler;
+          return { dispose: vi.fn() };
+        });
+        const viewSetup = setupProviderWithHostOptions(mockAgent, {});
+        publishViewEvent?.({ type: "catalog.changed", properties: {} });
+        viewSetup.disposeView();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(mockAgent.getProviders).not.toHaveBeenCalled();
+
+        let publishProviderEvent: ((event: AgentEvent) => void) | undefined;
+        mockAgent.onEvent.mockImplementation((handler: (event: AgentEvent) => void) => {
+          publishProviderEvent = handler;
+          return { dispose: vi.fn() };
+        });
+        const providerSetup = setupProviderWithHostOptions(mockAgent, {});
+        publishProviderEvent?.({ type: "catalog.changed", properties: {} });
+        providerSetup.provider.dispose();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(mockAgent.getProviders).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not publish an in-flight catalog refresh after its view is disposed", async () => {
+      vi.useFakeTimers();
+      try {
+        let releaseProviderRead: (() => void) | undefined;
+        mockAgent.getProviders.mockImplementation(async () => {
+          await new Promise<void>((resolve) => {
+            releaseProviderRead = resolve;
+          });
+          return { providers: [], default: {} };
+        });
+        let publishEvent: ((event: AgentEvent) => void) | undefined;
+        mockAgent.onEvent.mockImplementation((handler: (event: AgentEvent) => void) => {
+          publishEvent = handler;
+          return { dispose: vi.fn() };
+        });
+        const viewSetup = setupProviderWithHostOptions(mockAgent, {});
+        viewSetup.postMessage.mockClear();
+        publishEvent?.({ type: "catalog.changed", properties: {} });
+        await vi.advanceTimersByTimeAsync(150);
+        expect(releaseProviderRead).toBeDefined();
+
+        viewSetup.disposeView();
+        releaseProviderRead?.();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(viewSetup.postMessage).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("should register active editor change listener", () => {
@@ -2904,7 +3072,7 @@ describe("ChatViewProvider", () => {
       directory: "/workspace/project",
     };
     const rootFailure =
-      "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0; update OpenCode or Scribe.";
+      "Private OpenCode V2 startup failed (version-mismatch); child output and credentials were discarded. Scribe requires stable OpenCode V2 >=2.5.0 and <3.0.0; update OpenCode or Scribe.";
     const failedStatus: ChatSandboxStatus = {
       mode: "on",
       allowNetwork: false,
@@ -3121,7 +3289,7 @@ describe("ChatViewProvider", () => {
         config: "/home/.config/opencode",
         data: "/home/.data",
       });
-      vi.mocked(fs.readFile).mockResolvedValue('{"model":"anthropic/claude-4"}');
+      configFileContents.set("/home/.config/opencode/opencode.json", '{"model":"anthropic/claude-4"}');
 
       const { postMessage, sendMessage } = setupProvider(mockAgent);
 
@@ -3320,8 +3488,6 @@ describe("ChatViewProvider", () => {
     });
 
     it("should set configModel to undefined when config file read fails", async () => {
-      vi.mocked(fs.readFile).mockRejectedValue(new Error("ENOENT"));
-
       const { postMessage, sendMessage } = setupProvider(mockAgent);
       await sendMessage({ type: "ready" });
 
@@ -3365,7 +3531,8 @@ describe("ChatViewProvider", () => {
     });
 
     it("normalizes the V2 object form of the configured model", async () => {
-      vi.mocked(fs.readFile).mockResolvedValue(
+      configFileContents.set(
+        "/home/.config/opencode/opencode.json",
         '{"model":{"providerID":"claude-code","model":"opus","variant":"high"}}',
       );
 
@@ -3378,7 +3545,7 @@ describe("ChatViewProvider", () => {
     });
 
     it("ignores a malformed configured model", async () => {
-      vi.mocked(fs.readFile).mockResolvedValue('{"model":{"providerID":1}}');
+      configFileContents.set("/home/.config/opencode/opencode.json", '{"model":{"providerID":1}}');
 
       const { postMessage, sendMessage } = setupProvider(mockAgent);
       await sendMessage({ type: "ready" });
@@ -4023,7 +4190,7 @@ describe("ChatViewProvider", () => {
       mockAgent.listAllProviders.mockResolvedValue(allProviders);
       mockAgent.getAgents.mockResolvedValue(agents);
       mockAgent.getMcpStatus.mockResolvedValue(mcpStatus);
-      vi.mocked(fs.readFile).mockResolvedValue('{"model":"provider/model-1"}');
+      configFileContents.set("/home/.config/opencode/opencode.json", '{"model":"provider/model-1"}');
 
       const { provider, postMessage, sendMessage } = setupProvider(mockAgent);
       await sendMessage({ type: "selectSession", sessionId: "active" });
@@ -4249,6 +4416,180 @@ describe("ChatViewProvider", () => {
   // ============================================================
 
   describe("sendMessage", () => {
+    const attachmentProvider: ProviderInfo = {
+      id: "attachment-provider",
+      name: "Attachment Provider",
+      env: [],
+      models: {
+        "pdf-capable": {
+          id: "pdf-capable",
+          name: "PDF capable",
+          limit: { context: 16_000, output: 2_000 },
+          inputModalities: ["text", "pdf"],
+        },
+        "docx-capable": {
+          id: "docx-capable",
+          name: "DOCX capable",
+          limit: { context: 16_000, output: 2_000 },
+          inputModalities: ["text", "docx"],
+        },
+        "generic-input": {
+          id: "generic-input",
+          name: "Generic input",
+          limit: { context: 16_000, output: 2_000 },
+          inputModalities: ["text", "document"],
+        },
+      },
+    };
+
+    async function publishAttachmentCatalog(sendMessage: (message: unknown) => Promise<void>) {
+      await sendMessage({ type: "getProviders" });
+    }
+
+    it("keeps native PDF input for a model that advertises PDF support", async () => {
+      const extractor = vi.fn().mockResolvedValue("Quarterly report body.");
+      mockAgent.getProviders.mockResolvedValue({ providers: [attachmentProvider], default: {} });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+        documentAttachmentTextExtractor: extractor,
+      });
+      await publishAttachmentCatalog(sendMessage);
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "sess-1",
+        text: "Summarize these.",
+        model: { providerID: "attachment-provider", modelID: "pdf-capable" },
+        files: [{ filePath: "reports/native.pdf", fileName: "native.pdf" }],
+      });
+      expect(extractor).not.toHaveBeenCalled();
+      expect(mockAgent.sendMessage).toHaveBeenLastCalledWith(
+        "sess-1",
+        "Summarize these.",
+        expect.objectContaining({
+          files: [{ filePath: "reports/native.pdf", fileName: "native.pdf" }],
+        }),
+      );
+    });
+
+    it("extracts unsupported DOCX and preserves Markdown attachment shapes", async () => {
+      const extractor = vi.fn().mockResolvedValue("Quarterly report body.");
+      mockAgent.getProviders.mockResolvedValue({ providers: [attachmentProvider], default: {} });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+        documentAttachmentTextExtractor: extractor,
+      });
+      await publishAttachmentCatalog(sendMessage);
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "sess-1",
+        text: "Summarize these.",
+        model: { providerID: "attachment-provider", modelID: "generic-input" },
+        files: [
+          { filePath: "reports/fallback.docx", fileName: "fallback.docx" },
+          { filePath: "notes.md", fileName: "notes.md" },
+        ],
+      });
+
+      expect(extractor).toHaveBeenCalledWith("/workspace", "reports/fallback.docx");
+      expect(mockAgent.sendMessage).toHaveBeenLastCalledWith(
+        "sess-1",
+        "Summarize these.",
+        expect.objectContaining({
+          files: [{ filePath: "notes.md", fileName: "notes.md" }],
+          extractedAttachments: [
+            {
+              name: "fallback.docx",
+              text: "--- Attached file: fallback.docx (extracted text) ---\nQuarterly report body.",
+            },
+          ],
+        }),
+      );
+    });
+
+    it("keeps native DOCX input only when the model advertises the exact DOCX modality", async () => {
+      const extractor = vi.fn().mockResolvedValue("DOCX fallback text.");
+      mockAgent.getProviders.mockResolvedValue({ providers: [attachmentProvider], default: {} });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+        documentAttachmentTextExtractor: extractor,
+      });
+      await publishAttachmentCatalog(sendMessage);
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "sess-1",
+        text: "Read this.",
+        model: { providerID: "attachment-provider", modelID: "docx-capable" },
+        files: [{ filePath: "reports/native.docx", fileName: "native.docx" }],
+      });
+
+      expect(extractor).not.toHaveBeenCalled();
+      expect(mockAgent.sendMessage).toHaveBeenCalledWith(
+        "sess-1",
+        "Read this.",
+        expect.objectContaining({
+          files: [{ filePath: "reports/native.docx", fileName: "native.docx" }],
+        }),
+      );
+    });
+
+    it("treats an unknown PDF model as unsupported and sends only extracted text", async () => {
+      const extractor = vi.fn().mockResolvedValue("PDF fallback text.");
+      mockAgent.getProviders.mockResolvedValue({ providers: [attachmentProvider], default: {} });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+        documentAttachmentTextExtractor: extractor,
+      });
+      await publishAttachmentCatalog(sendMessage);
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "sess-1",
+        text: "Read this.",
+        model: { providerID: "missing-provider", modelID: "missing-model" },
+        files: [{ filePath: "docs/unknown.pdf", fileName: "unknown.pdf" }],
+      });
+
+      expect(extractor).toHaveBeenCalledWith("/workspace", "docs/unknown.pdf");
+      expect(mockAgent.sendMessage).toHaveBeenCalledWith(
+        "sess-1",
+        "Read this.",
+        expect.objectContaining({
+          extractedAttachments: [
+            {
+              name: "unknown.pdf",
+              text: "--- Attached file: unknown.pdf (extracted text) ---\nPDF fallback text.",
+            },
+          ],
+        }),
+      );
+      const options = (mockAgent.sendMessage as ReturnType<typeof vi.fn>).mock.calls[0][2] as Record<string, unknown>;
+      expect(options.files).toBeUndefined();
+    });
+
+    it("does not send an unreadable attachment and posts only its filename and bounded reason", async () => {
+      const extractor = vi.fn().mockRejectedValue(new DocumentAttachmentExtractionError("no-text"));
+      mockAgent.getProviders.mockResolvedValue({ providers: [attachmentProvider], default: {} });
+      const { sendMessage, postMessage } = setupProviderWithHostOptions(mockAgent, {
+        documentAttachmentTextExtractor: extractor,
+      });
+      await publishAttachmentCatalog(sendMessage);
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "sess-1",
+        text: "Summarize this.",
+        model: { providerID: "attachment-provider", modelID: "generic-input" },
+        files: [{ filePath: "private/reports/scan.pdf", fileName: "scan.pdf" }],
+      });
+
+      expect(mockAgent.sendMessage).not.toHaveBeenCalled();
+      expect(postMessage).toHaveBeenCalledWith({
+        type: "attachmentReadFailed",
+        fileName: "scan.pdf",
+        reason: "no-text",
+      });
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+    });
+
     it("should call agent.sendMessage with correct args (IAgent signature)", async () => {
       const { sendMessage } = setupProvider(mockAgent);
 
@@ -5303,7 +5644,7 @@ describe("ChatViewProvider", () => {
         connected: [],
       });
       mockAgent.getPath.mockResolvedValue({ config: "/cfg", data: "/data" });
-      vi.mocked(fs.readFile).mockResolvedValue('{"model":"openai/gpt-4"}');
+      configFileContents.set("/cfg/opencode.json", '{"model":"openai/gpt-4"}');
 
       const { postMessage, sendMessage } = setupProvider(mockAgent);
       await sendMessage({ type: "getProviders" });
@@ -5318,8 +5659,6 @@ describe("ChatViewProvider", () => {
     });
 
     it("should set configModel to undefined when file read fails", async () => {
-      vi.mocked(fs.readFile).mockRejectedValue(new Error("ENOENT"));
-
       const { postMessage, sendMessage } = setupProvider(mockAgent);
       await sendMessage({ type: "getProviders" });
 
@@ -5678,6 +6017,139 @@ describe("ChatViewProvider", () => {
         default: {},
       });
     });
+
+    it("persists a selected model before forwarding it to the agent", async () => {
+      const callOrder: string[] = [];
+      const chatModelPrefs: ChatModelPrefsStore = {
+        read: vi.fn(() => undefined),
+        write: vi.fn(async () => {
+          callOrder.push("persist");
+        }),
+      };
+      mockAgent.setModel = vi.fn(async () => {
+        callOrder.push("agent");
+      });
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, { chatModelPrefs });
+
+      await sendMessage({ type: "setModel", model: "anthropic/claude-4" });
+
+      expect(chatModelPrefs.write).toHaveBeenCalledWith({ providerID: "anthropic", modelID: "claude-4" });
+      expect(callOrder).toEqual(["persist", "agent"]);
+    });
+
+    it("persists prompt effort variants and omits an unset variant", async () => {
+      let stored: ChatModelPreference | undefined;
+      const chatModelPrefs: ChatModelPrefsStore = {
+        read: vi.fn(() => stored),
+        write: vi.fn(async (selection) => {
+          stored = selection;
+        }),
+      };
+      const { sendMessage } = setupProviderWithHostOptions(mockAgent, { chatModelPrefs });
+      const model = { providerID: "openai", modelID: "gpt-5.4" };
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "session-with-effort",
+        text: "Use high effort",
+        model,
+        effort: { id: "high" },
+      });
+      expect(stored).toEqual({ ...model, variant: "high" });
+
+      await sendMessage({
+        type: "sendMessage",
+        sessionId: "session-without-effort",
+        text: "Use the default effort",
+        model,
+      });
+      expect(stored).toEqual(model);
+      expect(stored).not.toHaveProperty("variant");
+    });
+  });
+
+  describe("workspace model restoration", () => {
+    const provider = {
+      id: "provider",
+      name: "Provider",
+      env: [],
+      models: {
+        model: { id: "model", name: "Model", limit: { context: 100, output: 20 } },
+      },
+    };
+
+    it("includes a catalog-present workspace model and applies it only once", async () => {
+      mockAgent.getProviders.mockResolvedValue({ providers: [provider], default: {} });
+      const chatModelPrefs: ChatModelPrefsStore = {
+        read: vi.fn(() => ({ providerID: "provider", modelID: "model", variant: "high" })),
+        write: vi.fn().mockResolvedValue(undefined),
+      };
+      const { postMessage, sendMessage } = setupProviderWithHostOptions(mockAgent, { chatModelPrefs });
+
+      await sendMessage({ type: "ready" });
+      await sendMessage({ type: "getProviders" });
+      await sendMessage({ type: "getProviders" });
+
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "providers", workspaceModel: "provider/model" }),
+      );
+      expect(mockAgent.setModel).toHaveBeenCalledOnce();
+      expect(mockAgent.setModel).toHaveBeenCalledWith("provider/model");
+      expect(chatModelPrefs.write).not.toHaveBeenCalled();
+    });
+
+    it("publishes workspaceModel from the catalog-change refresh path", async () => {
+      vi.useFakeTimers();
+      try {
+        mockAgent.getProviders.mockResolvedValue({ providers: [provider], default: {} });
+        let publishEvent: ((event: AgentEvent) => void) | undefined;
+        mockAgent.onEvent.mockImplementation((handler: (event: AgentEvent) => void) => {
+          publishEvent = handler;
+          return { dispose: vi.fn() };
+        });
+        const chatModelPrefs: ChatModelPrefsStore = {
+          read: vi.fn(() => ({ providerID: "provider", modelID: "model" })),
+          write: vi.fn().mockResolvedValue(undefined),
+        };
+        const { postMessage } = setupProviderWithHostOptions(mockAgent, { chatModelPrefs });
+        postMessage.mockClear();
+
+        publishEvent?.({ type: "catalog.changed", properties: {} });
+        await vi.advanceTimersByTimeAsync(150);
+
+        expect(postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "providers", workspaceModel: "provider/model" }),
+        );
+        expect(mockAgent.setModel).toHaveBeenCalledOnce();
+        expect(mockAgent.setModel).toHaveBeenCalledWith("provider/model");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not publish or delete a stored model that is absent from the catalog", async () => {
+      mockAgent.getProviders.mockResolvedValue({ providers: [provider], default: {} });
+      const storedSelection: ChatModelPreference = {
+        providerID: "provider",
+        modelID: "missing-model",
+        variant: "high",
+      };
+      const chatModelPrefs: ChatModelPrefsStore = {
+        read: vi.fn(() => storedSelection),
+        write: vi.fn().mockResolvedValue(undefined),
+      };
+      const { postMessage, sendMessage } = setupProviderWithHostOptions(mockAgent, { chatModelPrefs });
+
+      await sendMessage({ type: "getProviders" });
+
+      const providersMessage = postMessage.mock.calls
+        .map(([message]) => message)
+        .find((message) => message.type === "providers");
+      expect(providersMessage).not.toHaveProperty("workspaceModel");
+      expect(chatModelPrefs.write).not.toHaveBeenCalled();
+      expect(chatModelPrefs.read()).toEqual(storedSelection);
+      expect(mockAgent.setModel).not.toHaveBeenCalled();
+    });
   });
 
   // ============================================================
@@ -5856,6 +6328,173 @@ describe("ChatViewProvider", () => {
         expect(postMessage).toHaveBeenCalledWith({ type: "mcpPrefs", prefs: { selected: false }, locked: [] });
         expect(mockAgent.connectMcp).not.toHaveBeenCalled();
         expect(mockAgent.disconnectMcp).not.toHaveBeenCalled();
+      });
+
+      it("reconnects once after a selected pattern change has been persisted", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn(async () => {
+          expect(store.state).toEqual({ "pdf-reader": true });
+        });
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true, unused: false } });
+
+        expect(store.write).toHaveBeenCalledTimes(2);
+        expect(onChatMcpPrefsChanged).toHaveBeenCalledOnce();
+      });
+
+      it("does not reconnect when different preference maps derive the same selected patterns", async () => {
+        const store = createStore({ "server.name": true, oldUnticked: false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+
+        await sendMessage({ type: "setMcpPrefs", prefs: { server_name: true, newUnticked: false } });
+
+        expect(store.write).toHaveBeenCalledWith({ server_name: true, newUnticked: false });
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+      });
+
+      it("defers reconnect until every session is idle", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "busy" } } });
+        onEvent({ type: "session.status", properties: { sessionID: "background", status: { type: "busy" } } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "idle" } } });
+        await flushMicrotasks();
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+
+        onEvent({ type: "session.status", properties: { sessionID: "background", status: { type: "idle" } } });
+        await flushMicrotasks();
+        expect(onChatMcpPrefsChanged).toHaveBeenCalledOnce();
+      });
+
+      it("coalesces changes while busy and reconnects once using the latest preferences", async () => {
+        const store = createStore({ "pdf-reader": false, "brave-search": false });
+        const onChatMcpPrefsChanged = vi.fn(async () => {
+          expect(store.state).toEqual({ "pdf-reader": true, "brave-search": true });
+        });
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "busy" } } });
+
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true, "brave-search": false } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true, "brave-search": true } });
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "idle" } } });
+        await flushMicrotasks();
+        expect(onChatMcpPrefsChanged).toHaveBeenCalledOnce();
+      });
+
+      it("cancels a pending reconnect when preferences return to the launch-time pattern set", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "busy" } } });
+
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": false } });
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "idle" } } });
+        await flushMicrotasks();
+
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+      });
+
+      it("clears a pending reconnect when another server connection applies the latest preferences", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "busy" } } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+
+        onEvent({ type: "server.connected", properties: {} });
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "idle" } } });
+        await flushMicrotasks();
+
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+      });
+
+      it("clears a pending reconnect when the provider is disposed", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { provider, sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "busy" } } });
+        await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+
+        provider.dispose();
+        onEvent({ type: "session.status", properties: { sessionID: "active", status: { type: "idle" } } });
+        await flushMicrotasks();
+
+        expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+      });
+
+      it("counts hidden-session activity before suppressing its events", async () => {
+        const store = createStore({ "pdf-reader": false });
+        const onChatMcpPrefsChanged = vi.fn().mockResolvedValue(undefined);
+        const { sendMessage } = setupProviderWithHostOptions(mockAgent, {
+          chatMcpPrefs: store,
+          onChatMcpPrefsChanged,
+        });
+        await sendMessage({ type: "selectSession", sessionId: "active" });
+        const token = hiddenSessionRegistry.beginHiddenSession(`${HIDDEN_SESSION_MARKER_PREFIX}mcp-busy`);
+        if (!token || !hiddenSessionRegistry.confirmHiddenSession(token, "hidden-mcp-session")) {
+          throw new Error("Expected hidden session registration");
+        }
+        const onEvent = vi.mocked(mockAgent.onEvent).mock.calls[0]?.[0] as (event: unknown) => void;
+
+        try {
+          onEvent({
+            type: "session.status",
+            properties: { sessionID: "hidden-mcp-session", status: { type: "busy" } },
+          });
+          await sendMessage({ type: "setMcpPrefs", prefs: { "pdf-reader": true } });
+          expect(onChatMcpPrefsChanged).not.toHaveBeenCalled();
+
+          onEvent({
+            type: "session.status",
+            properties: { sessionID: "hidden-mcp-session", status: { type: "idle" } },
+          });
+          await flushMicrotasks();
+          expect(onChatMcpPrefsChanged).toHaveBeenCalledOnce();
+        } finally {
+          hiddenSessionRegistry.forgetHiddenSession("hidden-mcp-session");
+        }
       });
     });
 

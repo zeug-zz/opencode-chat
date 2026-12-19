@@ -87,7 +87,7 @@ type Result = {
   status: "RUNNING" | "PASS" | "FAIL" | "BLOCKED";
   qualification: "NATIVE_TEXT_IMAGE_ATTACHMENT_NOT_HOST_UI";
   expectedServer: "2.2.0";
-  clientPackage: "@opencode/client@2.1.0";
+  clientPackage: "@opencode/client@2.6.3";
   sourceCommit: string;
   sourceCommitMeaning: "inspected-release-tag";
   executablePath: string | null;
@@ -616,7 +616,7 @@ it.skipIf(!enabled)(
       status: "RUNNING",
       qualification: "NATIVE_TEXT_IMAGE_ATTACHMENT_NOT_HOST_UI",
       expectedServer: "2.2.0",
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       sourceCommit,
       sourceCommitMeaning: "inspected-release-tag",
       executablePath: executable && isAbsolute(executable) ? resolve(executable) : null,
@@ -729,7 +729,7 @@ it.skipIf(!enabled)(
         ),
       ) as { name?: unknown; version?: unknown };
       checks.executableAndInstalledClientPinned =
-        clientMeta.name === "@opencode/client" && clientMeta.version === "2.1.0";
+        clientMeta.name === "@opencode/client" && clientMeta.version === "2.6.3";
       if (!checks.executableAndInstalledClientPinned)
         throw Object.assign(new Error(), { code: "client_version_mismatch" });
       isolation = await createV2TestIsolation(runRoot);

@@ -1,5 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { buildMcpOverlay } from "../mcp-overlay";
+import { buildMcpOverlay, buildSelectedMcpToolPatterns } from "../mcp-overlay";
+
+describe("buildSelectedMcpToolPatterns", () => {
+  it("sanitizes, deduplicates, and sorts only strictly selected server namespaces", () => {
+    expect(
+      buildSelectedMcpToolPatterns({
+        "pdf-reader": true,
+        "name.with!punctuation": true,
+        "a.b": true,
+        a_b: true,
+        "context-mode": true,
+        unticked: false,
+        truthy: 1,
+      }),
+    ).toEqual(["a_b_*", "context-mode_*", "name_with_punctuation_*", "pdf-reader_*"]);
+  });
+
+  it("derives the context-mode MCP namespace through the normal sanitizer", () => {
+    expect(buildSelectedMcpToolPatterns({ "context-mode": true })).toEqual(["context-mode_*"]);
+    expect(buildSelectedMcpToolPatterns({ "context-mode": false, "context-mode-copy": true })).toEqual([
+      "context-mode-copy_*",
+    ]);
+  });
+
+  it("does not derive patterns from the reserved Hindsight or empty namespaces", () => {
+    expect(buildSelectedMcpToolPatterns({ hindsight: true })).toEqual([]);
+    expect(buildSelectedMcpToolPatterns({ Hindsight: true })).toEqual([]);
+    expect(buildSelectedMcpToolPatterns({ "": true })).toEqual([]);
+  });
+});
 
 describe("buildMcpOverlay", () => {
   it("copies selected full native definitions and suppresses unselected servers", () => {

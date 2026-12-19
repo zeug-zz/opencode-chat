@@ -16,7 +16,7 @@ import {
 } from "./v2-test-isolation.js";
 
 const EXPECTED_VERSION = "2.2.0";
-const EXPECTED_CLIENT_VERSION = "2.1.0";
+const EXPECTED_CLIENT_VERSION = "2.6.3";
 const EXPECTED_CLIENT_NAME = "@opencode/client";
 const SOURCE_COMMIT = "1097e2668b1e08ad63bdf0b1c4860b9bc01e420c";
 const OVERALL_TIMEOUT_MS = 90_000;
@@ -72,7 +72,7 @@ const REQUIRED_CHECKS = [
 export interface SpikeResult {
   readonly status: "PASS" | "FAIL";
   readonly expectedVersion: string;
-  readonly clientPackage: "@opencode/client@2.1.0";
+  readonly clientPackage: "@opencode/client@2.6.3";
   readonly observedVersion?: string;
   readonly sourceCommit: string;
   readonly qualification: "BUILTIN_HTTP_MOCK_PROVIDER_API_SPIKE_ONLY" | "CUSTOM_MOCK_PROVIDER_API_SPIKE_ONLY";
@@ -952,7 +952,7 @@ export async function runV2ContractSpike(): Promise<SpikeResult> {
     const evidence: SpikeResult = {
       status,
       expectedVersion: EXPECTED_VERSION,
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       ...(observedVersion ? { observedVersion } : {}),
       sourceCommit: SOURCE_COMMIT,
       sourceCommitMeaning: "inspected-release-tag",

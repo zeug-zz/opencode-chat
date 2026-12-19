@@ -46,6 +46,7 @@ const REASONING_DIAGNOSTIC_OUTCOMES = new Set([
   "ready",
   "unavailable",
   "missing-model",
+  "retry-after-catalog",
   "af-unavailable",
   "provider-unavailable",
   "readiness-rejected",
@@ -247,6 +248,7 @@ export type ReasoningDiagnosticOutcome =
   | "ready"
   | "unavailable"
   | "missing-model"
+  | "retry-after-catalog"
   | "af-unavailable"
   | "provider-unavailable"
   | "readiness-rejected"

@@ -42,6 +42,18 @@ export const ko: LocaleSchema = {
   "message.copyMarkdown": "마크다운 복사",
   "message.moreActions": "More actions",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "문서를 읽을 수 없습니다",
+      "no-text": "추출할 수 있는 텍스트가 없습니다",
+      "too-large": "파일이 20 MiB 제한을 초과합니다",
+      "too-long": "추출된 텍스트가 500,000자 제한을 초과합니다",
+      timeout: "텍스트 추출 시간이 초과되었습니다",
+    };
+    return `첨부 파일 "${fileName}"을(를) 읽을 수 없습니다: ${details[reason]}.`;
+  },
+  "attachment.dismiss": "닫기",
+
   // MessagesArea
   "checkpoint.revertTitle": "이 지점으로 되돌리기",
   "checkpoint.retryFromHere": "여기서 다시 시도",

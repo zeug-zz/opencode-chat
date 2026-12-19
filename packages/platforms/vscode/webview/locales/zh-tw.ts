@@ -42,6 +42,18 @@ export const zhTw: LocaleSchema = {
   "message.copyMarkdown": "複製 Markdown",
   "message.moreActions": "More actions",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "無法讀取文件",
+      "no-text": "找不到可擷取的文字",
+      "too-large": "檔案超過 20 MiB 限制",
+      "too-long": "擷取的文字超過 500,000 字元限制",
+      timeout: "文字擷取逾時",
+    };
+    return `無法讀取附件「${fileName}」：${details[reason]}。`;
+  },
+  "attachment.dismiss": "關閉",
+
   // MessagesArea
   "checkpoint.revertTitle": "回退到此處",
   "checkpoint.retryFromHere": "從此處重試",

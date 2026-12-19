@@ -34,10 +34,45 @@ const buildOptions = {
   },
 };
 
+const hostBuildOptions = {
+  ...buildOptions,
+  external: ["vscode", "./document-attachment-extractor.js"],
+};
+
+const documentExtractorBuildOptions = {
+  ...buildOptions,
+  entryPoints: ["src/document-attachment-extractor.ts"],
+  outfile: "dist/document-attachment-extractor.js",
+  sourcemap: false,
+  external: ["vscode", "./document-attachment-pdf.js", "./document-attachment-docx.js"],
+};
+
+const pdfExtractorBuildOptions = {
+  ...buildOptions,
+  entryPoints: ["src/document-attachment-pdf.ts"],
+  outfile: "dist/document-attachment-pdf.js",
+  sourcemap: false,
+};
+
+const docxExtractorBuildOptions = {
+  ...buildOptions,
+  entryPoints: ["src/document-attachment-docx.ts"],
+  outfile: "dist/document-attachment-docx.js",
+  sourcemap: false,
+};
+
 if (watch) {
-  const ctx = await esbuild.context(buildOptions);
-  await ctx.watch();
+  const contexts = await Promise.all(
+    [hostBuildOptions, documentExtractorBuildOptions, pdfExtractorBuildOptions, docxExtractorBuildOptions].map(
+      (options) => esbuild.context(options),
+    ),
+  );
+  await Promise.all(contexts.map((ctx) => ctx.watch()));
   console.log("Watching for changes...");
 } else {
-  await esbuild.build(buildOptions);
+  await Promise.all(
+    [hostBuildOptions, documentExtractorBuildOptions, pdfExtractorBuildOptions, docxExtractorBuildOptions].map(
+      (options) => esbuild.build(options),
+    ),
+  );
 }

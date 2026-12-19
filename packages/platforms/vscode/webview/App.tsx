@@ -2,6 +2,7 @@ import type {
   AgentCapabilities,
   AgentEvent,
   AgentInfo,
+  AttachmentReadFailureReason,
   BundledResourceMetadata,
   ChatSandboxSettings,
   ChatSandboxStatus,
@@ -25,7 +26,7 @@ import { useLocale } from "./hooks/useLocale";
 import { useMcp } from "./hooks/useMcp";
 import { useMessages } from "./hooks/useMessages";
 import { usePermissions } from "./hooks/usePermissions";
-import { useProviders } from "./hooks/useProviders";
+import { resolveAvailableModelSelection, useProviders } from "./hooks/useProviders";
 import { useQuestions } from "./hooks/useQuestions";
 import { useReasoningAssist } from "./hooks/useReasoningAssist";
 import type { ReasoningReviewPreferencePatch } from "./hooks/useReasoningReview";
@@ -150,6 +151,14 @@ export function App() {
   const [capabilities, setCapabilities] = useState<AgentCapabilities | undefined>(undefined);
   const [chatSandboxStatus, setChatSandboxStatus] = useState<ChatSandboxStatus | null>(null);
   const [queuedPromptCount, setQueuedPromptCount] = useState(0);
+  const [attachmentFailure, setAttachmentFailure] = useState<{
+    fileName: string;
+    reason: AttachmentReadFailureReason;
+  } | null>(null);
+
+  useEffect(() => {
+    setAttachmentFailure(null);
+  }, [session.activeSession?.id]);
 
   useEffect(() => {
     setQueuedPromptCount(0);
@@ -386,20 +395,20 @@ export function App() {
         case "providers": {
           prov.setProviders(data.providers);
           prov.setAllProvidersData(data.allProviders);
-          // サーバーのモデル設定を反映する（config.model → default の順でフォールバック）
-          prov.setSelectedModel(() => {
-            const modelStr =
-              data.configModel || data.default.general || data.default.code || Object.values(data.default)[0];
-            if (!modelStr) return null;
-            const slashIndex = modelStr.indexOf("/");
-            if (slashIndex < 0) return null;
-            return {
-              providerID: modelStr.slice(0, slashIndex),
-              modelID: modelStr.slice(slashIndex + 1),
-            };
-          });
+          prov.setSelectedModel((current) =>
+            resolveAvailableModelSelection(
+              current,
+              data.workspaceModel,
+              data.configModel,
+              data.default,
+              data.providers,
+            ),
+          );
           break;
         }
+        case "attachmentReadFailed":
+          setAttachmentFailure({ fileName: data.fileName, reason: data.reason });
+          break;
         case "openEditors":
           setOpenEditors(data.files);
           break;
@@ -802,6 +811,20 @@ export function App() {
             canRedo={canRedo}
             isBusy={session.sessionBusy}
           />
+          {attachmentFailure && (
+            <div className="attachment-notice" role="alert">
+              <span>
+                {locale.strings["attachment.cannotRead"](attachmentFailure.fileName, attachmentFailure.reason)}
+              </span>
+              <button
+                type="button"
+                aria-label={locale.strings["attachment.dismiss"]}
+                onClick={() => setAttachmentFailure(null)}
+              >
+                {locale.strings["attachment.dismiss"]}
+              </button>
+            </div>
+          )}
           {session.showSessionList && (
             <SessionList
               sessions={session.sessions}

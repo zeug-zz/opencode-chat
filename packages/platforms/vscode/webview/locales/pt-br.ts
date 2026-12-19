@@ -42,6 +42,18 @@ export const ptBr: LocaleSchema = {
   "message.copyMarkdown": "Copiar Markdown",
   "message.moreActions": "More actions",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "não foi possível ler o documento",
+      "no-text": "nenhum texto extraível foi encontrado",
+      "too-large": "o arquivo excede o limite de 20 MiB",
+      "too-long": "o texto extraído excede o limite de 500.000 caracteres",
+      timeout: "o tempo de extração do texto expirou",
+    };
+    return `Não foi possível ler o anexo "${fileName}": ${details[reason]}.`;
+  },
+  "attachment.dismiss": "Fechar",
+
   // MessagesArea
   "checkpoint.revertTitle": "Reverter para este ponto",
   "checkpoint.retryFromHere": "Tentar novamente daqui",

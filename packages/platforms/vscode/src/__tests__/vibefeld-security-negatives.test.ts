@@ -86,12 +86,21 @@ const adversarialPrivateSources = [
   readSource("../vibefeld/adversarial-review-reasoning-review-controller.ts"),
   readSource("../vibefeld/fixture-adversarial-review-seam.ts"),
 ];
-const nativeAgentOverlay = buildChatOverlay(undefined, undefined, undefined, undefined, undefined, undefined, {
-  model: "provider/model",
-  prompt: RESTRICTED_REVIEW_PROMPT,
-  maxSteps: 1,
-  dynamicToolNames: [],
-}).agents as Record<
+const nativeAgentOverlay = buildChatOverlay(
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  {
+    model: "provider/model",
+    prompt: RESTRICTED_REVIEW_PROMPT,
+    maxSteps: 1,
+    dynamicToolNames: [],
+  },
+  { firecrawl: true, "context-mode": true, "paper-search": true },
+).agents as Record<
   string,
   {
     mode: string;
@@ -431,7 +440,7 @@ describe("Vibefeld runtime bridge security negatives", () => {
     expect(agentSource).toContain("RESTRICTED_REVIEW_AGENT_NAME");
     expect(agentSource).toContain("buildRestrictedReviewAgentEntry");
     expect(agentSource).toContain("restrictedReview");
-    const restrictedOverlayBlock = agentSource.match(/const restrictedAgentOverlay[\s\S]*?return \{/u)?.[0] ?? "";
+    const restrictedOverlayBlock = agentSource.match(/const restrictedAgentOverlay[\s\S]*?: undefined;/u)?.[0] ?? "";
     expect(restrictedOverlayBlock).not.toMatch(/plugin|mcp/iu);
     expect(agentSource).not.toMatch(
       /(?:chatPrompt|writePrompt|task|plugin|mcp|customTools)[\s\S]{0,120}vibefeld-restricted-review/iu,
@@ -927,13 +936,13 @@ describe("Reasoning-assist security negatives", () => {
       "websearch",
       "question",
       "execute",
-      "firecrawl_*",
-      "context-mode_*",
-      "paper-search_*",
       "ctx_*",
       "subagent",
       "subagent",
       "subagent",
+      "context-mode_*",
+      "firecrawl_*",
+      "paper-search_*",
     ]);
     expect(allowedActions(nativeAgentOverlay["chat-research-worker"])).toEqual([
       "read",
@@ -943,10 +952,10 @@ describe("Reasoning-assist security negatives", () => {
       "webfetch",
       "websearch",
       "execute",
-      "firecrawl_*",
-      "context-mode_*",
-      "paper-search_*",
       "ctx_*",
+      "context-mode_*",
+      "firecrawl_*",
+      "paper-search_*",
     ]);
     expect(allowedActions(nativeAgentOverlay.build)).toEqual([
       "read",
@@ -957,6 +966,10 @@ describe("Reasoning-assist security negatives", () => {
       "websearch",
       "edit",
       "execute",
+      "ctx_*",
+      "context-mode_*",
+      "firecrawl_*",
+      "paper-search_*",
     ]);
     for (const role of [
       nativeAgentOverlay.scout,
@@ -972,6 +985,12 @@ describe("Reasoning-assist security negatives", () => {
     expect(nativeAgentOverlay["chat-research-worker"].permissions).not.toContainEqual(
       expect.objectContaining({ action: "edit", effect: "allow" }),
     );
+    expect(nativeAgentOverlay.build.permissions).not.toContainEqual(
+      expect.objectContaining({ action: "bash", effect: "allow" }),
+    );
+    expect(nativeAgentOverlay.build.permissions).not.toContainEqual(
+      expect.objectContaining({ action: "task", effect: "allow" }),
+    );
     const reviewer = nativeAgentOverlay[RESTRICTED_REVIEW_AGENT_NAME];
     expect(reviewer.permissions.every(({ effect }) => effect === "deny")).toBe(true);
     expect(reviewer.permissions).toContainEqual({ action: "execute", resource: "*", effect: "deny" });
@@ -986,9 +1005,9 @@ describe("Reasoning-assist security negatives", () => {
       /runReasoningAssistStage|createReasoningAssistContext|adversarial-review/iu,
     );
 
-    // The worker MCP allow list is exactly the reviewed package prefixes; no AF
-    // or assist MCP/tool prefix is added.
-    expect(nativeWorkerMcpAllows).toEqual(["firecrawl_*", "context-mode_*", "paper-search_*", "ctx_*"]);
+    // The worker receives selected MCP namespaces plus native Context Mode's
+    // plugin namespace; Hindsight and unrelated tool prefixes remain denied.
+    expect(nativeWorkerMcpAllows).toEqual(["ctx_*", "context-mode_*", "firecrawl_*", "paper-search_*"]);
     expect(nativeWorkerPermissions).not.toContainEqual(
       expect.objectContaining({ action: "hindsight_*", effect: "allow" }),
     );
