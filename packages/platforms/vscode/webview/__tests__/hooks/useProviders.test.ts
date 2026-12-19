@@ -1,7 +1,7 @@
 import type { AllProvidersData, ModelInfo, ProviderInfo, UIPersistedState } from "@opencode-chat/core";
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { useProviders } from "../../hooks/useProviders";
+import { resolveAvailableModelSelection, useProviders } from "../../hooks/useProviders";
 import { getPersistedState, postMessage, setPersistedState } from "../../vscode-api";
 
 // ============================================================
@@ -91,6 +91,59 @@ const allProvidersDataFixture: AllProvidersData = {
   default: {},
   connected: ["openai", "anthropic", "deepseek"],
 };
+
+describe("resolveAvailableModelSelection", () => {
+  it("keeps the current catalog model ahead of workspace, config, and defaults", () => {
+    expect(
+      resolveAvailableModelSelection(
+        { providerID: "anthropic", modelID: "claude-opus" },
+        "openai/gpt-5.4",
+        "deepseek/deepseek-reasoner",
+        { general: "openai/gpt-5.4" },
+        [openaiProvider, anthropicProvider, deepseekProvider],
+      ),
+    ).toEqual({ providerID: "anthropic", modelID: "claude-opus" });
+  });
+
+  it("uses the workspace model when the current selection is absent", () => {
+    expect(
+      resolveAvailableModelSelection(
+        null,
+        "openai/gpt-5.4",
+        "anthropic/claude-opus",
+        { general: "deepseek/deepseek-reasoner" },
+        [openaiProvider, anthropicProvider, deepseekProvider],
+      ),
+    ).toEqual({ providerID: "openai", modelID: "gpt-5.4" });
+  });
+
+  it("skips a stale workspace model and falls back to the configured model", () => {
+    expect(
+      resolveAvailableModelSelection(null, "missing/model", "anthropic/claude-opus", { general: "openai/gpt-5.4" }, [
+        openaiProvider,
+        anthropicProvider,
+      ]),
+    ).toEqual({ providerID: "anthropic", modelID: "claude-opus" });
+  });
+
+  it("skips unavailable configured models and follows the native default-key order", () => {
+    expect(
+      resolveAvailableModelSelection(
+        null,
+        undefined,
+        "missing/model",
+        { general: "missing/general", code: "deepseek/deepseek-reasoner" },
+        [deepseekProvider],
+      ),
+    ).toEqual({ providerID: "deepseek", modelID: "deepseek-reasoner" });
+  });
+
+  it("returns null when no candidate is available", () => {
+    expect(
+      resolveAvailableModelSelection(null, "missing/workspace", "missing/config", { general: "missing/default" }, []),
+    ).toBeNull();
+  });
+});
 
 describe("useProviders", () => {
   // initial state

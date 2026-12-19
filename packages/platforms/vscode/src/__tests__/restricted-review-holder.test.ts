@@ -274,6 +274,52 @@ describe("RestrictedReviewHolder", () => {
     expect(report.mock.calls.flat().join(" ")).not.toMatch(/model id|credential|\/workspace/u);
   });
 
+  it("re-resolves once after the first catalog opportunity and becomes available", async () => {
+    const { provider } = makeProvider();
+    const binding = makeBinding();
+    let attempt = 0;
+    const createProvider = vi.fn(async (): Promise<RestrictedReviewProviderResolution> => {
+      attempt += 1;
+      return attempt === 1 ? { ok: false, reason: "model-unavailable" } : { ok: true, provider };
+    });
+    const report = vi.fn();
+    const holder = new RestrictedReviewHolder({
+      afRuntime: availableAf,
+      createProvider,
+      createBinding: async () => binding,
+      report,
+    });
+
+    await holder.rebind();
+    expect(holder.getSnapshot().runtime).toEqual({ state: "unavailable", reason: "model-unavailable" });
+    await holder.retryAfterCatalog();
+    await holder.retryAfterCatalog();
+
+    expect(createProvider).toHaveBeenCalledTimes(2);
+    expect(holder.getSnapshot()).toMatchObject({ runtime: { state: "available" }, adapter: binding.adapter });
+    expect(report).toHaveBeenCalledWith("provider", "retry-after-catalog", undefined);
+    await holder.dispose();
+  });
+
+  it("does not re-arm the retry after its one re-resolution also reports missing-model", async () => {
+    const createProvider = vi.fn(
+      async (): Promise<RestrictedReviewProviderResolution> => ({ ok: false, reason: "model-unavailable" }),
+    );
+    const holder = new RestrictedReviewHolder({
+      afRuntime: availableAf,
+      createProvider,
+      createBinding: vi.fn(),
+    });
+
+    await holder.rebind();
+    await holder.retryAfterCatalog();
+    await holder.retryAfterCatalog();
+
+    expect(createProvider).toHaveBeenCalledTimes(2);
+    expect(holder.getSnapshot().runtime).toEqual({ state: "unavailable", reason: "model-unavailable" });
+    await holder.dispose();
+  });
+
   it("keeps readiness rejection unavailable and never constructs an adapter", async () => {
     const { provider } = makeProvider(false);
     const createBinding = vi.fn();

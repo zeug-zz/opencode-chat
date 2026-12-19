@@ -42,6 +42,18 @@ export const ja: LocaleSchema = {
   "message.copyMarkdown": "マークダウンをコピー",
   "message.moreActions": "その他のアクション",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "文書を読み取れませんでした",
+      "no-text": "抽出可能なテキストがありません",
+      "too-large": "ファイルが 20 MiB の上限を超えています",
+      "too-long": "抽出テキストが 500,000 文字の上限を超えています",
+      timeout: "テキスト抽出がタイムアウトしました",
+    };
+    return `添付ファイル「${fileName}」を読み取れませんでした：${details[reason]}。`;
+  },
+  "attachment.dismiss": "閉じる",
+
   // MessagesArea
   "checkpoint.revertTitle": "ここまで巻き戻す",
   "checkpoint.retryFromHere": "ここからやり直す",

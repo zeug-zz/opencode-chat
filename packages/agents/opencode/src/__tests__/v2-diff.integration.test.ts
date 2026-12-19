@@ -28,7 +28,7 @@ const executable = process.env.OPENCODE_CHAT_V2_SPIKE_EXECUTABLE;
 const projectRoot = fileURLToPath(new URL("../../../../../", import.meta.url));
 const sourceCommit = "1097e2668b1e08ad63bdf0b1c4860b9bc01e420c";
 const expectedExecutableSha256 = "0614b30fd17c27258b16cd6ea9ab03e1160fa9897e4cefd2d9a5d86f71a0af11";
-const expectedClientVersion = "2.1.0";
+const expectedClientVersion = "2.6.3";
 const timeoutMs = 60_000;
 const apiLimit = 85;
 const modelLimit = 7;
@@ -180,7 +180,7 @@ function strictEvidenceValid(value: unknown): boolean {
   if (
     value.observedVersion !== "2.2.0" ||
     value.sourceCommit !== sourceCommit ||
-    value.clientPackage !== "@opencode/client@2.1.0"
+    value.clientPackage !== "@opencode/client@2.6.3"
   )
     return false;
   if (value.executableSha256 !== expectedExecutableSha256 || !isRecord(value.bounds) || !isRecord(value.counts))
@@ -219,7 +219,7 @@ function strictEvidenceValid(value: unknown): boolean {
     preTeardown.observedVersion !== "2.2.0" ||
     preTeardown.sourceCommit !== sourceCommit ||
     preTeardown.executableSha256 !== expectedExecutableSha256 ||
-    preTeardown.clientPackage !== "@opencode/client@2.1.0" ||
+    preTeardown.clientPackage !== "@opencode/client@2.6.3" ||
     JSON.stringify(preTeardown.bounds) !== JSON.stringify(expectedBounds)
   )
     return false;
@@ -246,7 +246,7 @@ type Manifest = {
   databasePath: string | null;
   qualification: "PRODUCTION_ADAPTER_PRIVATE_SERVER_NATIVE_DIFF_WRITE_CONDITIONAL_FIXTURE_AGENT_TODO_CONFIG_SOURCE_READS_NATIVE_REVERT_UNREVERT_AND_RESTRICTED_REVIEW_STAGE";
   sourceCommitMeaning: "inspected-release-tag";
-  clientPackage: "@opencode/client@2.1.0";
+  clientPackage: "@opencode/client@2.6.3";
   bounds: {
     overallMs: number;
     maxApiRequests: number;
@@ -287,7 +287,7 @@ type Manifest = {
     observedVersion: string | null;
     sourceCommit: string;
     executableSha256: string | null;
-    clientPackage: "@opencode/client@2.1.0";
+    clientPackage: "@opencode/client@2.6.3";
     bounds: Manifest["bounds"];
     checks: Record<string, boolean>;
     counts: Manifest["counts"];
@@ -599,7 +599,7 @@ it("requires all named lifecycle evidence, pins, bounds, pre-teardown checks, an
     expectedVersion: "2.2.0",
     observedVersion: "2.2.0",
     sourceCommit,
-    clientPackage: "@opencode/client@2.1.0",
+    clientPackage: "@opencode/client@2.6.3",
     executableSha256: expectedExecutableSha256,
     bounds: expectedBounds,
     counts: {
@@ -630,7 +630,7 @@ it("requires all named lifecycle evidence, pins, bounds, pre-teardown checks, an
       observedVersion: "2.2.0",
       sourceCommit,
       executableSha256: expectedExecutableSha256,
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       bounds: expectedBounds,
       checks: Object.fromEntries(requiredCheckNames.map((name) => [name, true])),
       counts: {
@@ -721,7 +721,7 @@ it.skipIf(!runEnabled)(
       qualification:
         "PRODUCTION_ADAPTER_PRIVATE_SERVER_NATIVE_DIFF_WRITE_CONDITIONAL_FIXTURE_AGENT_TODO_CONFIG_SOURCE_READS_NATIVE_REVERT_UNREVERT_AND_RESTRICTED_REVIEW_STAGE",
       sourceCommitMeaning: "inspected-release-tag",
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       bounds: runtimeManifestBounds(),
       counts: {
         apiRequests: 0,
@@ -788,7 +788,7 @@ it.skipIf(!runEnabled)(
         await readFile(
           resolve(
             root,
-            "node_modules/.pnpm/@opencode+client@2.1.0_effect@4.0.1/node_modules/@opencode/client/package.json",
+            "node_modules/.pnpm/@opencode+client@2.6.3_effect@4.1.0/node_modules/@opencode/client/package.json",
           ),
           "utf8",
         ),

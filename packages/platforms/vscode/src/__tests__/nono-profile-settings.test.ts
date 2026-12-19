@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { promptForInitialNonoProfile, readSelectedNonoProfile, selectNonoProfile } from "../nono-profile-settings";
+import { discoverNonoProfiles } from "../nono-resolver";
 
 const workspaceTarget = vscode.Uri.file("/workspace/project");
 
 vi.mock("../nono-resolver", () => ({
-  discoverNonoProfiles: vi.fn().mockResolvedValue(["opencode-local", "writing"]),
+  discoverNonoProfiles: vi.fn().mockResolvedValue({ profiles: ["opencode-local", "writing"] }),
 }));
 
 describe("nono profile settings", () => {
@@ -57,6 +58,19 @@ describe("nono profile settings", () => {
 
     expect(update).not.toHaveBeenCalled();
     expect(vscode.workspace.fs.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("reports a bounded profile-list diagnostic to the caller", async () => {
+    vi.mocked(discoverNonoProfiles).mockResolvedValueOnce({
+      profiles: [],
+      diagnostic: "preflight-output-limit",
+    });
+    const reportDiagnostic = vi.fn();
+
+    await selectNonoProfile(workspaceTarget, reportDiagnostic);
+
+    expect(reportDiagnostic).toHaveBeenCalledWith("preflight-output-limit");
+    expect(vscode.window.showQuickPick).toHaveBeenCalled();
   });
 
   it("writes only the supported workspace setting", async () => {

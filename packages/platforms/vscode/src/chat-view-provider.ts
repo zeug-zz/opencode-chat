@@ -2,24 +2,31 @@ import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+  buildSelectedMcpToolPatterns,
+  readGlobalConfigModel,
   SCRIBE_REASONING_CONTEXT_GRACE_MS,
   SCRIBE_REASONING_CONTEXT_MAX_BRIEF_BYTES,
   SCRIBE_REASONING_CONTEXT_MAX_BRIEF_CHARS,
   validateMemoryRetentionSummary,
 } from "@opencode-chat/agent-opencode";
 import type {
+  AllProvidersData,
   AppPaths,
+  AttachmentReadFailureReason,
   BundledCommandInvocation,
   BundledResourceMetadata,
   ChatMessageWithParts,
   ChatSandboxSettings,
   ChatSandboxStatus,
   ChatSession,
+  ExtractedAttachment,
+  FileAttachment,
   HostToUIMessage,
   IAgent,
   IPlatformServices,
   MemoryProviderStatus,
   MemoryRetentionStatus,
+  ProviderInfo,
   ReasoningAssistBriefDeliveryResult,
   ReasoningReviewProgressStage,
   ReasoningReviewRuntime,
@@ -29,6 +36,13 @@ import type {
 import { DEFAULT_MEMORY_RETENTION_POLICY } from "@opencode-chat/core";
 import * as vscode from "vscode";
 import type { ChatMcpPrefs, ChatMcpPrefsStore } from "./chat-mcp-prefs";
+import { type ChatModelPreference, type ChatModelPrefsStore, sanitizeChatModelPreference } from "./chat-model-prefs";
+import type { DocumentAttachmentTextExtractor } from "./document-attachment-extractor";
+import {
+  DOCUMENT_ATTACHMENT_MAX_TEXT_CHARS,
+  DocumentAttachmentExtractionError,
+  getAttachmentReadFailureReason,
+} from "./document-attachment-policy";
 import { hiddenSessionRegistry } from "./vibefeld/hidden-session-registry";
 import { composeReasoningAssistBrief, composeReasoningAssistSummary } from "./vibefeld/reasoning-assist-brief";
 import { runReasoningAssistPreflight } from "./vibefeld/reasoning-assist-orchestrator";
@@ -52,6 +66,7 @@ import { resolveEffectiveVibefeldEnabled, type VibefeldPreference } from "./vibe
 import { resolveTabInputFile } from "./vscode-platform-services";
 
 type NormalPrompt = Extract<UIToHostMessage, { type: "sendMessage" }>;
+type PreparedPrompt = NormalPrompt & { extractedAttachments?: ExtractedAttachment[] };
 
 const AGENT_REQUIRED_MESSAGE_TYPES: ReadonlySet<UIToHostMessage["type"]> = new Set([
   "sendMessage",
@@ -94,7 +109,7 @@ type PromptDispatch = {
 type PromptQueueState = {
   active: boolean;
   waitingForBusy: boolean;
-  pending: NormalPrompt[];
+  pending: PreparedPrompt[];
   currentDispatch?: PromptDispatch;
   reconnectIdleDispatch?: PromptDispatch;
 };
@@ -173,18 +188,46 @@ export type ReasoningReviewPreferenceSeam = Readonly<{
 
 const MEMORY_RETENTION_PERMISSION = "hindsight_ingest_document";
 export const MEMORY_RETENTION_CONFIRMATION_TTL_MS = 30_000;
+const CATALOG_REFRESH_DEBOUNCE_MS = 150;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** V2 stores `model` as `{ providerID, model, variant? }`; the Webview expects "providerID/model". */
-function normalizeConfigModel(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (isRecord(value) && typeof value.providerID === "string" && typeof value.model === "string") {
-    if (value.providerID.length > 0 && value.model.length > 0) return `${value.providerID}/${value.model}`;
-  }
-  return undefined;
+function parseModelPreference(model: unknown): ChatModelPreference | undefined {
+  if (typeof model !== "string") return undefined;
+  const separator = model.indexOf("/");
+  if (separator <= 0 || separator === model.length - 1) return undefined;
+  return sanitizeChatModelPreference({
+    providerID: model.slice(0, separator),
+    modelID: model.slice(separator + 1),
+  });
+}
+
+function modelExistsInCatalog(selection: ChatModelPreference, providers: ProviderInfo[]): boolean {
+  const provider = providers.find((candidate) => candidate.id === selection.providerID);
+  return provider !== undefined && Object.hasOwn(provider.models, selection.modelID);
+}
+
+function attachmentDisplayName(filePath: string): string {
+  const baseName = filePath.split(/[\\/]/u).at(-1);
+  const name = Array.from(baseName ?? "")
+    .filter((character) => {
+      const code = character.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .slice(0, 128)
+    .join("");
+  return name || "attachment";
+}
+
+const extractDocumentAttachmentText: DocumentAttachmentTextExtractor = async (workspacePath, filePath) => {
+  const { extractDocumentAttachmentText: extract } = await import("./document-attachment-extractor.js");
+  return extract(workspacePath, filePath);
+};
+
+function attachmentFailureReason(error: unknown): AttachmentReadFailureReason {
+  return getAttachmentReadFailureReason(error) ?? "cannot-read";
 }
 
 function getStructuredRetentionSummary(metadata: Record<string, unknown>): unknown {
@@ -203,6 +246,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "opencode-chat.chatView";
 
   private view: vscode.WebviewView | undefined;
+  private agentEventSubscription: ReturnType<IAgent["onEvent"]> | undefined;
+  private viewDisposeSubscription: vscode.Disposable | undefined;
+  private catalogRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private catalogRefreshGeneration = 0;
   // OpenCode サーバーには「現在アクティブなセッション」を保持する API がないため、
   // UI クライアント側で管理する（TUI も同様の設計）。
   private activeSession: ChatSession | null = null;
@@ -220,6 +267,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly chatSystemPrompt: string | null;
   private readonly writeSystemPrompt: string | null;
   private readonly setChatSandboxSettings?: (settings: ChatSandboxSettings) => Promise<ChatSandboxStatus>;
+  private readonly onChatMcpPrefsChanged?: () => Promise<void>;
   private readonly reasoningReviewController?: IReasoningReviewController;
   private readonly getReasoningReviewController?: () => IReasoningReviewController | undefined;
   private readonly getReasoningRuntime?: () => ReasoningReviewRuntime | undefined;
@@ -239,11 +287,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly reasoningDiagnosticNow: () => number;
   private reasoningReviewRuntime: ReasoningReviewRuntime | undefined;
   private readonly chatMcpPrefs?: ChatMcpPrefsStore;
+  private mcpPrefsReconnectPending = false;
+  private mcpPrefsPatternsAtLaunch: readonly string[] = [];
+  private readonly chatModelPrefs?: ChatModelPrefsStore;
+  private documentModelCatalog: { providers: ProviderInfo[] } | undefined;
+  private readonly documentAttachmentTextExtractor: DocumentAttachmentTextExtractor;
+  private workspaceModelRestoreStarted = false;
   private readonly chatMcpLocked?: () => readonly string[];
   private readonly initialAppPaths?: AppPaths;
   private agentAvailable = true;
   private readonly onAgentConnected?: () => void;
   private readonly onAgentUnavailable?: () => void;
+  private readonly onCatalogRetryOpportunity?: () => void;
   private readonly bundledResources: readonly BundledResourceMetadata[];
   private readonly bundledCommandNames: ReadonlySet<string>;
   private readonly promptQueues = new Map<string, PromptQueueState>();
@@ -325,6 +380,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly platformServices: IPlatformServices,
     options?: {
       setChatSandboxSettings?: (settings: ChatSandboxSettings) => Promise<ChatSandboxStatus>;
+      onChatMcpPrefsChanged?: () => Promise<void>;
       memoryProviderStatus?: MemoryProviderStatus;
       memoryRetentionStatus?: MemoryRetentionStatus;
       reasoningReviewController?: IReasoningReviewController;
@@ -338,12 +394,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       reasoningDiagnostics?: ReasoningDiagnosticReporter;
       reasoningDiagnosticNow?: () => number;
       chatMcpPrefs?: ChatMcpPrefsStore;
+      chatModelPrefs?: ChatModelPrefsStore;
+      documentAttachmentTextExtractor?: DocumentAttachmentTextExtractor;
       /** Servers denied by higher-authority (system/managed) configuration at the last inventory. */
       chatMcpLocked?: () => readonly string[];
       initialAppPaths?: AppPaths;
       agentAvailable?: boolean;
       onAgentConnected?: () => void;
       onAgentUnavailable?: () => void;
+      onCatalogRetryOpportunity?: () => void;
       bundledCommandNames?: readonly string[];
       bundledResources?: readonly BundledResourceMetadata[];
     },
@@ -351,6 +410,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.chatSystemPrompt = this.loadSystemPrompt("CHAT_SYSTEM.md");
     this.writeSystemPrompt = this.loadSystemPrompt("WRITE_SYSTEM.md");
     this.setChatSandboxSettings = options?.setChatSandboxSettings;
+    this.onChatMcpPrefsChanged = options?.onChatMcpPrefsChanged;
     this.memoryProviderStatus = options?.memoryProviderStatus ?? {
       id: "none",
       displayName: "No memory provider",
@@ -372,11 +432,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.reasoningDiagnostics = options?.reasoningDiagnostics ?? createReasoningDiagnosticReporter();
     this.reasoningDiagnosticNow = createReasoningDiagnosticClock(options?.reasoningDiagnosticNow);
     this.chatMcpPrefs = options?.chatMcpPrefs;
+    this.mcpPrefsPatternsAtLaunch = buildSelectedMcpToolPatterns(this.chatMcpPrefs?.read());
+    this.chatModelPrefs = options?.chatModelPrefs;
+    this.documentAttachmentTextExtractor = options?.documentAttachmentTextExtractor ?? extractDocumentAttachmentText;
     this.chatMcpLocked = options?.chatMcpLocked;
     this.initialAppPaths = options?.initialAppPaths;
     this.agentAvailable = options?.agentAvailable ?? true;
     this.onAgentConnected = options?.onAgentConnected;
     this.onAgentUnavailable = options?.onAgentUnavailable;
+    this.onCatalogRetryOpportunity = options?.onCatalogRetryOpportunity;
     this.bundledResources = options?.bundledResources ?? [];
     this.bundledCommandNames = new Set(options?.bundledCommandNames ?? []);
   }
@@ -386,11 +450,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.agentAvailable = available;
     if (available) return;
 
+    this.workspaceModelRestoreStarted = false;
+    this.documentModelCatalog = undefined;
     this.refreshGeneration++;
     this.sessionOperationGeneration++;
     this.sessionListRequestGeneration++;
     this.connectionRefreshGeneration++;
     this.reconnectRefreshState = undefined;
+    this.clearCatalogRefreshTimer();
     this.invalidateAllRetentionPermissions();
     this.cancelAllReasoningAssistWork();
     this.cancelAllReasoningReviewWork();
@@ -407,6 +474,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken,
   ): void {
+    this.clearCatalogRefreshTimer();
+    this.agentEventSubscription?.dispose();
+    this.viewDisposeSubscription?.dispose();
     this.view = webviewView;
 
     webviewView.webview.options = {
@@ -419,7 +489,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.onDidReceiveMessage((message: UIToHostMessage) => this.handleWebviewMessage(message));
 
     // SSE イベントを Webview に転送する
-    this.agent.onEvent((event) => {
+    this.agentEventSubscription = this.agent.onEvent((event) => {
+      if (event.type === "catalog.changed") {
+        this.notifyCatalogRetryOpportunity();
+        this.scheduleCatalogRefresh();
+        return;
+      }
       // A payload-less event (e.g. a serialized server.connected without its
       // empty properties) must forward without throwing on field access.
       const properties = (event.properties ?? {}) as unknown as {
@@ -428,10 +503,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       };
       const sessionId = properties.sessionID ?? properties.info?.id;
       const title = properties.info?.title;
-      if (
+      const hiddenEvent =
         (sessionId !== undefined && hiddenSessionRegistry.isHiddenSessionId(sessionId)) ||
-        (title !== undefined && hiddenSessionRegistry.suppressPendingEvent(title))
-      ) {
+        (title !== undefined && hiddenSessionRegistry.suppressPendingEvent(title));
+      if (hiddenEvent) {
+        if (event.type === "session.status") {
+          this.handleSessionStatus(event.properties.sessionID, event.properties.status.type, true);
+        }
         return;
       }
       if (
@@ -483,6 +561,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.cancelReasoningReviewsForSession(event.properties.info.id, false);
         this.clearPromptQueue(event.properties.info.id);
         this.clearRetentionPermissions(event.properties.info.id);
+        this.reconnectMcpPrefsWhenIdle();
       } else if (event.type === "session.error") {
         this.clearRetentionPermissions(event.properties.sessionID);
       }
@@ -492,6 +571,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // started on a previous connection must not surface on the new one.
       const streamEventType: string = event.type;
       if (streamEventType === "server.connected") {
+        this.mcpPrefsReconnectPending = false;
+        this.mcpPrefsPatternsAtLaunch = buildSelectedMcpToolPatterns(this.chatMcpPrefs?.read());
         // Invalidate old-generation assist work before asking the host to
         // publish readiness for the replacement connection.
         this.cancelAllReasoningAssistWork();
@@ -549,6 +630,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
       }
     });
+    this.viewDisposeSubscription = webviewView.onDidDispose(() => {
+      if (this.view !== webviewView) return;
+      this.view = undefined;
+      this.clearCatalogRefreshTimer();
+      this.agentEventSubscription?.dispose();
+      this.agentEventSubscription = undefined;
+      this.viewDisposeSubscription = undefined;
+    });
 
     // アクティブエディタが変わるたびに Webview に通知する
     // (プッシュ型通知はメッセージルーターの責務として残す)
@@ -558,6 +647,222 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     vscode.window.tabGroups.onDidChangeTabs(() => {
       this.publishActiveEditor();
     });
+  }
+
+  dispose(): void {
+    this.clearCatalogRefreshTimer();
+    this.mcpPrefsReconnectPending = false;
+    this.agentEventSubscription?.dispose();
+    this.agentEventSubscription = undefined;
+    this.viewDisposeSubscription?.dispose();
+    this.viewDisposeSubscription = undefined;
+    this.view = undefined;
+  }
+
+  private notifyCatalogRetryOpportunity(): void {
+    try {
+      this.onCatalogRetryOpportunity?.();
+    } catch {
+      // A model-dependent review retry must not affect ordinary Chat behavior.
+    }
+  }
+
+  private scheduleCatalogRefresh(): void {
+    if (!this.view || !this.agentAvailable) return;
+    this.clearCatalogRefreshTimer();
+    const generation = this.catalogRefreshGeneration;
+    this.catalogRefreshTimer = setTimeout(() => {
+      this.catalogRefreshTimer = undefined;
+      void this.refreshCatalogs(generation).catch(() => {
+        console.error("[OpenCode] Catalog refresh failed.");
+      });
+    }, CATALOG_REFRESH_DEBOUNCE_MS);
+  }
+
+  private clearCatalogRefreshTimer(): number {
+    if (this.catalogRefreshTimer !== undefined) clearTimeout(this.catalogRefreshTimer);
+    this.catalogRefreshTimer = undefined;
+    this.catalogRefreshGeneration += 1;
+    return this.catalogRefreshGeneration;
+  }
+
+  private async refreshCatalogs(generation: number): Promise<void> {
+    const view = this.view;
+    const isCurrent = () =>
+      view !== undefined && this.view === view && this.agentAvailable && generation === this.catalogRefreshGeneration;
+    if (!isCurrent()) return;
+    this.documentModelCatalog = undefined;
+    const [providersResult, allProvidersResult, agentsResult, pathsResult] = await Promise.allSettled([
+      this.agent.getProviders(),
+      this.agent.listAllProviders(),
+      this.agent.getAgents(),
+      this.agent.getPath(),
+    ]);
+    if (!isCurrent()) return;
+
+    const labelled = [
+      ["providers", providersResult],
+      ["allProviders", allProvidersResult],
+      ["agents", agentsResult],
+      ["paths", pathsResult],
+    ] as const;
+    const failed = labelled.filter(([, result]) => result.status === "rejected").map(([label]) => label);
+    if (failed.length > 0) {
+      console.error(`[OpenCode] Catalog refresh could not load: ${failed.join(", ")}.`);
+    }
+
+    if (providersResult.status === "fulfilled" && providersResult.value.providers.length > 0 && isCurrent()) {
+      this.notifyCatalogRetryOpportunity();
+    }
+    if (providersResult.status === "fulfilled" && allProvidersResult.status === "fulfilled") {
+      const paths = pathsResult.status === "fulfilled" ? pathsResult.value : this.initialAppPaths;
+      const configModel = paths ? await this.readConfigModel(paths) : undefined;
+      if (!isCurrent()) return;
+      await this.postProvidersMessage(
+        {
+          providers: providersResult.value.providers,
+          allProviders: allProvidersResult.value,
+          default: providersResult.value.default,
+          configModel,
+        },
+        isCurrent,
+      );
+    }
+    if (!isCurrent()) return;
+    if (agentsResult.status === "fulfilled") {
+      this.postMessage({ type: "agents", agents: hiddenSessionRegistry.filterAgents(agentsResult.value) });
+    }
+  }
+
+  private async postProvidersMessage(
+    data: {
+      providers: ProviderInfo[];
+      allProviders: AllProvidersData;
+      default: Record<string, string>;
+      configModel?: string;
+    },
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    if (!isCurrent()) return;
+    const selection = sanitizeChatModelPreference(this.chatModelPrefs?.read());
+    const workspaceModel =
+      selection && modelExistsInCatalog(selection, data.providers)
+        ? `${selection.providerID}/${selection.modelID}`
+        : undefined;
+
+    if (workspaceModel && !this.workspaceModelRestoreStarted && this.agent.setModel) {
+      this.workspaceModelRestoreStarted = true;
+      await this.agent.setModel(workspaceModel);
+    }
+    if (!isCurrent()) return;
+
+    this.documentModelCatalog = { providers: data.providers };
+    this.postMessage({
+      type: "providers",
+      providers: data.providers,
+      allProviders: data.allProviders,
+      default: data.default,
+      configModel: data.configModel,
+      ...(workspaceModel === undefined ? {} : { workspaceModel }),
+    });
+  }
+
+  private async persistPromptModelPreference(
+    model: NormalPrompt["model"],
+    effort: NormalPrompt["effort"],
+  ): Promise<void> {
+    const store = this.chatModelPrefs;
+    if (!store) return;
+
+    const selection = model ? sanitizeChatModelPreference(model) : store.read();
+    if (!selection) return;
+    if (effort !== undefined && (!isRecord(effort) || typeof effort.id !== "string")) return;
+
+    const updatedSelection = sanitizeChatModelPreference({
+      providerID: selection.providerID,
+      modelID: selection.modelID,
+      ...(effort === undefined ? {} : { variant: effort.id }),
+    });
+    if (updatedSelection) await store.write(updatedSelection);
+  }
+
+  private getDocumentModelInfo(model: NormalPrompt["model"]): ProviderInfo["models"][string] | undefined {
+    const catalog = this.documentModelCatalog;
+    if (
+      !catalog ||
+      !model ||
+      typeof model.providerID !== "string" ||
+      typeof model.modelID !== "string" ||
+      !model.providerID ||
+      !model.modelID
+    ) {
+      return undefined;
+    }
+    return catalog.providers.find((provider) => provider.id === model.providerID)?.models[model.modelID];
+  }
+
+  private modelSupportsNativeDocument(model: NormalPrompt["model"], extension: ".pdf" | ".docx"): boolean {
+    const modalities = this.getDocumentModelInfo(model)?.inputModalities;
+    return Array.isArray(modalities) && modalities.includes(extension.slice(1));
+  }
+
+  private async prepareAttachmentOptions(
+    files: FileAttachment[] | undefined,
+    model: NormalPrompt["model"],
+  ): Promise<{ files: FileAttachment[] | undefined; extractedAttachments?: ExtractedAttachment[] } | undefined> {
+    if (!files?.length) return { files };
+
+    const nativeFiles: FileAttachment[] = [];
+    const extractedAttachments: ExtractedAttachment[] = [];
+    let extractedCharacterCount = 0;
+    const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    for (const file of files) {
+      if (!file || typeof file.filePath !== "string" || typeof file.fileName !== "string") {
+        this.postMessage({ type: "attachmentReadFailed", fileName: "attachment", reason: "cannot-read" });
+        return undefined;
+      }
+      const extension = path.extname(file.filePath).toLowerCase();
+      if (extension !== ".pdf" && extension !== ".docx") {
+        nativeFiles.push(file);
+        continue;
+      }
+      if (this.modelSupportsNativeDocument(model, extension)) {
+        nativeFiles.push(file);
+        continue;
+      }
+
+      const fileName = attachmentDisplayName(file.filePath);
+      try {
+        if (!workspacePath) throw new Error("Workspace unavailable.");
+        const text = await this.documentAttachmentTextExtractor(workspacePath, file.filePath);
+        if (typeof text !== "string") throw new DocumentAttachmentExtractionError("cannot-read");
+        if (!text.trim()) throw new DocumentAttachmentExtractionError("no-text");
+        if (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath !== workspacePath) {
+          throw new DocumentAttachmentExtractionError("cannot-read");
+        }
+        if (text.length > DOCUMENT_ATTACHMENT_MAX_TEXT_CHARS) {
+          throw new DocumentAttachmentExtractionError("too-long");
+        }
+        const extractedText = `--- Attached file: ${fileName} (extracted text) ---\n${text.trim()}`;
+        extractedCharacterCount += extractedText.length;
+        if (extractedCharacterCount > DOCUMENT_ATTACHMENT_MAX_TEXT_CHARS) {
+          throw new DocumentAttachmentExtractionError("too-long");
+        }
+        extractedAttachments.push({ name: fileName, text: extractedText });
+      } catch (error) {
+        this.postMessage({
+          type: "attachmentReadFailed",
+          fileName,
+          reason: attachmentFailureReason(error),
+        });
+        return undefined;
+      }
+    }
+
+    return {
+      files: nativeFiles.length > 0 ? nativeFiles : undefined,
+      ...(extractedAttachments.length > 0 ? { extractedAttachments } : {}),
+    };
   }
 
   private async handleWebviewMessage(message: UIToHostMessage): Promise<void> {
@@ -618,23 +923,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           files: message.files?.map((file) => ({ ...file })),
           ...(bundledCommand ? { bundledCommand: { ...bundledCommand } } : { bundledCommand: undefined }),
         };
-        const state = this.promptQueues.get(prompt.sessionId) ?? {
+        const attachmentOptions = await this.prepareAttachmentOptions(prompt.files, prompt.model);
+        if (!attachmentOptions) break;
+        const preparedPrompt: PreparedPrompt = { ...prompt, ...attachmentOptions };
+        await this.persistPromptModelPreference(preparedPrompt.model, preparedPrompt.effort);
+        const state = this.promptQueues.get(preparedPrompt.sessionId) ?? {
           active: false,
           waitingForBusy: false,
           pending: [],
         };
-        this.cancelReasoningReviewsForSession(prompt.sessionId, true);
-        this.promptQueues.set(prompt.sessionId, state);
+        this.cancelReasoningReviewsForSession(preparedPrompt.sessionId, true);
+        this.promptQueues.set(preparedPrompt.sessionId, state);
         if (state.active || state.pending.length > 0) {
-          this.cancelReasoningAssist(prompt.sessionId);
-          state.pending.push(prompt);
-          this.postQueuedPromptCount(prompt.sessionId, state.pending.length);
+          this.cancelReasoningAssist(preparedPrompt.sessionId);
+          state.pending.push(preparedPrompt);
+          this.postQueuedPromptCount(preparedPrompt.sessionId, state.pending.length);
           break;
         }
         state.active = true;
         state.waitingForBusy = true;
-        this.postQueuedPromptCount(prompt.sessionId, 0);
-        await this.dispatchPrompt(prompt, state);
+        this.postQueuedPromptCount(preparedPrompt.sessionId, 0);
+        await this.dispatchPrompt(preparedPrompt, state);
         break;
       }
       case "setReasoningReviewPreference": {
@@ -775,19 +1084,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case "getProviders": {
+        const catalogRefreshGeneration = this.clearCatalogRefreshTimer();
+        this.documentModelCatalog = undefined;
+        const providersPromise = this.agent.getProviders().then((providersData) => {
+          if (
+            catalogRefreshGeneration === this.catalogRefreshGeneration &&
+            this.view &&
+            this.agentAvailable &&
+            providersData.providers.length > 0
+          ) {
+            this.notifyCatalogRetryOpportunity();
+          }
+          return providersData;
+        });
         const [providersData, allProviders, paths] = await Promise.all([
-          this.agent.getProviders(),
+          providersPromise,
           this.agent.listAllProviders(),
           this.agent.getPath(),
         ]);
         const configModel = await this.readConfigModel(paths);
-        this.postMessage({
-          type: "providers",
-          providers: providersData.providers,
-          allProviders,
-          default: providersData.default,
-          configModel,
-        });
+        if (catalogRefreshGeneration !== this.catalogRefreshGeneration || !this.view || !this.agentAvailable) break;
+        await this.postProvidersMessage(
+          {
+            providers: providersData.providers,
+            allProviders,
+            default: providersData.default,
+            configModel,
+          },
+          () =>
+            catalogRefreshGeneration === this.catalogRefreshGeneration &&
+            this.view !== undefined &&
+            this.agentAvailable,
+        );
         break;
       }
       // --- Platform operations delegated to IPlatformServices ---
@@ -824,13 +1152,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.cancelReasoningReviewsForSession(message.sessionId, true);
         const operationGeneration = ++this.sessionOperationGeneration;
         ++this.sessionListRequestGeneration;
+        const attachmentOptions = await this.prepareAttachmentOptions(message.files, message.model);
+        if (!attachmentOptions) break;
+        await this.persistPromptModelPreference(message.model, message.effort);
         // 1. 指定メッセージまで巻き戻す（そのメッセージ以降を削除）
         const session = await this.agent.revertSession(message.sessionId, message.messageId);
         await this.publishActiveSession(session, operationGeneration, message.sessionId);
         // 2. 編集後のテキストを送信
         await this.agent.sendMessage(message.sessionId, message.text, {
           model: message.model,
-          files: message.files,
+          files: attachmentOptions.files,
+          ...(attachmentOptions.extractedAttachments === undefined
+            ? {}
+            : { extractedAttachments: attachmentOptions.extractedAttachments }),
           ...(message.primaryAgent !== undefined && { primaryAgent: message.primaryAgent }),
           ...(message.system !== undefined || message.primaryAgent !== undefined
             ? { system: this.getSystemPrompt(message.primaryAgent, message.system) }
@@ -892,8 +1226,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case "setModel": {
-        // Delegate the in-memory model default to the agent.
+        const selection = parseModelPreference(message.model);
+        if (selection && this.chatModelPrefs) await this.chatModelPrefs.write(selection);
         await this.agent.setModel!(message.model);
+        this.workspaceModelRestoreStarted = true;
         this.postMessage({ type: "modelUpdated", model: message.model, default: {} });
         break;
       }
@@ -973,8 +1309,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       case "setMcpPrefs": {
         const incomingPrefs = sanitizeMcpPrefs(message.prefs);
-        if (this.chatMcpPrefs) await this.chatMcpPrefs.write(incomingPrefs);
+        const prefsStore = this.chatMcpPrefs;
+        const previousPatterns = buildSelectedMcpToolPatterns(prefsStore?.read());
+        if (prefsStore) await prefsStore.write(incomingPrefs);
         this.postMcpPrefs();
+        const nextPatterns = buildSelectedMcpToolPatterns(incomingPrefs);
+        if (
+          prefsStore &&
+          (previousPatterns.length !== nextPatterns.length ||
+            previousPatterns.some((pattern, index) => pattern !== nextPatterns[index]))
+        ) {
+          if (sameMcpToolPatterns(nextPatterns, this.mcpPrefsPatternsAtLaunch)) {
+            this.mcpPrefsReconnectPending = false;
+          } else if (this.hasBusySessions()) {
+            this.mcpPrefsReconnectPending = true;
+          } else {
+            this.mcpPrefsReconnectPending = false;
+            await this.onChatMcpPrefsChanged?.();
+          }
+        }
         break;
       }
       case "connectMcp": {
@@ -1050,6 +1403,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    const catalogRefreshGeneration = this.clearCatalogRefreshTimer();
+    this.documentModelCatalog = undefined;
     const refreshGeneration = ++this.refreshGeneration;
     const isCurrentRefresh = () => refreshGeneration === this.refreshGeneration;
     const operationGeneration = this.sessionOperationGeneration;
@@ -1080,6 +1435,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (failed.length > 0) {
       console.error(`[OpenCode] Refresh could not load: ${failed.join(", ")}.`);
     }
+    if (
+      catalogRefreshGeneration === this.catalogRefreshGeneration &&
+      providersResult.status === "fulfilled" &&
+      providersResult.value.providers.length > 0
+    ) {
+      this.notifyCatalogRetryOpportunity();
+    }
 
     const sessionOperationIsCurrent = operationGeneration === this.sessionOperationGeneration;
     const listRequestIsCurrent = listRequestGeneration === this.sessionListRequestGeneration;
@@ -1098,16 +1460,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.publishActiveSession(this.activeSession, operationGeneration, activeSessionId, isCurrentRefresh);
     }
     if (!isCurrentRefresh()) return;
-    if (providersResult.status === "fulfilled" && allProvidersResult.status === "fulfilled") {
-      this.postMessage({
-        type: "providers",
-        providers: providersResult.value.providers,
-        allProviders: allProvidersResult.value,
-        default: providersResult.value.default,
-        configModel,
-      });
+    if (
+      catalogRefreshGeneration === this.catalogRefreshGeneration &&
+      providersResult.status === "fulfilled" &&
+      allProvidersResult.status === "fulfilled"
+    ) {
+      await this.postProvidersMessage(
+        {
+          providers: providersResult.value.providers,
+          allProviders: allProvidersResult.value,
+          default: providersResult.value.default,
+          configModel,
+        },
+        () =>
+          catalogRefreshGeneration === this.catalogRefreshGeneration &&
+          isCurrentRefresh() &&
+          this.view !== undefined &&
+          this.agentAvailable,
+      );
     }
-    if (agentsResult.status === "fulfilled") {
+    if (!isCurrentRefresh()) return;
+    if (catalogRefreshGeneration === this.catalogRefreshGeneration && agentsResult.status === "fulfilled") {
       this.postMessage({ type: "agents", agents: hiddenSessionRegistry.filterAgents(agentsResult.value) });
     }
     if (mcpStatusResult.status === "fulfilled") {
@@ -1122,12 +1495,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Reads the configured default model as the "providerID/model" string the Webview consumes. */
   private async readConfigModel(paths: AppPaths): Promise<string | undefined> {
-    try {
-      const raw = await fs.readFile(path.join(paths.config, "opencode.json"), "utf-8");
-      return normalizeConfigModel(JSON.parse(raw).model);
-    } catch {
-      return undefined;
-    }
+    return readGlobalConfigModel(paths.config);
   }
 
   publishChatSandboxStatus(status: ChatSandboxStatus): void {
@@ -1319,14 +1687,34 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postMessage({ type: "queuedPrompts", sessionId, count });
   }
 
+  private hasBusySessions(): boolean {
+    for (const state of this.promptQueues.values()) {
+      if (state.active) return true;
+    }
+    return false;
+  }
+
+  private reconnectMcpPrefsWhenIdle(): void {
+    if (!this.mcpPrefsReconnectPending || this.hasBusySessions()) return;
+
+    this.mcpPrefsReconnectPending = false;
+    const latestPatterns = buildSelectedMcpToolPatterns(this.chatMcpPrefs?.read());
+    if (sameMcpToolPatterns(latestPatterns, this.mcpPrefsPatternsAtLaunch)) return;
+
+    const reconnect = this.onChatMcpPrefsChanged;
+    if (!reconnect) return;
+    void reconnect().catch(() => {
+      console.error("[OpenCode] Failed to reconnect after Chat MCP preferences changed.");
+    });
+  }
+
   private requireCapability(capability: keyof ReturnType<IAgent["getCapabilities"]>): void {
     if (!this.agent.getCapabilities()[capability]) {
       throw new Error(`OpenCode operation unavailable: ${capability}.`);
     }
   }
 
-  private handleSessionStatus(sessionId: string, status: "busy" | "idle"): void {
-    if (sessionId !== this.activeSession?.id) return;
+  private handleSessionStatus(sessionId: string, status: "busy" | "idle", hidden = false): void {
     const state = this.promptQueues.get(sessionId);
     if (status === "busy") {
       const activeState = state ?? { active: true, waitingForBusy: false, pending: [] };
@@ -1336,7 +1724,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.promptQueues.set(sessionId, activeState);
       return;
     }
-    if (!state?.active) return;
+    if (hidden || sessionId !== this.activeSession?.id) {
+      if (state && !state.currentDispatch && state.pending.length === 0) {
+        state.active = false;
+        state.waitingForBusy = false;
+        state.reconnectIdleDispatch = undefined;
+      }
+      this.reconnectMcpPrefsWhenIdle();
+      return;
+    }
+    if (!state?.active) {
+      this.reconnectMcpPrefsWhenIdle();
+      return;
+    }
     if (state.waitingForBusy) {
       const reconnectDispatch = state.reconnectIdleDispatch;
       if (reconnectDispatch !== state.currentDispatch || !reconnectDispatch?.admitted) return;
@@ -1358,6 +1758,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (state.pending.length === 0) {
       state.active = false;
       state.currentDispatch = undefined;
+      this.reconnectMcpPrefsWhenIdle();
       return;
     }
     state.active = true;
@@ -1811,7 +2212,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async dispatchPrompt(prompt: NormalPrompt, state: PromptQueueState): Promise<void> {
+  private async dispatchPrompt(prompt: PreparedPrompt, state: PromptQueueState): Promise<void> {
     const dispatch: PromptDispatch = { admitted: false };
     const dispatchStartedAt = this.reasoningDiagnosticNow();
     let dispatchDiagnosticRecorded = false;
@@ -2052,6 +2453,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ...(turnId === undefined ? {} : { turnID: turnId }),
         model: prompt.model,
         files: prompt.files,
+        ...(prompt.extractedAttachments === undefined ? {} : { extractedAttachments: prompt.extractedAttachments }),
         agent: prompt.agent,
         primaryAgent: prompt.primaryAgent,
         skill: prompt.skill,
@@ -2139,4 +2541,8 @@ function sanitizeMcpPrefs(value: Record<string, boolean>): ChatMcpPrefs {
     if (typeof enabled === "boolean") prefs[server] = enabled;
   }
   return prefs;
+}
+
+function sameMcpToolPatterns(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((pattern, index) => pattern === right[index]);
 }

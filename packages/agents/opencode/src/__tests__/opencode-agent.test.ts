@@ -17,11 +17,18 @@ import type {
   SessionMessageUser,
   SessionRenamed,
   V2Event,
+  ModelInfo as V2ModelInfo,
 } from "@opencode/client";
 import { ClientError } from "@opencode/client";
 import type { AgentEvent } from "@opencode-chat/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HINDSIGHT_DISABLE_HOOKS_ENV, type HindsightCompanionIntegration } from "../hindsight-companion-integration";
+import {
+  buildHindsightCompanionIntegration,
+  HINDSIGHT_APPROVED_TOOL_IDS,
+  HINDSIGHT_DISABLE_HOOKS_ENV,
+  HINDSIGHT_RECALL_TOOL_IDS,
+  type HindsightCompanionIntegration,
+} from "../hindsight-companion-integration";
 import { OpenCodeAgent, OpenCodeOperationUnavailableError } from "../opencode-agent";
 import {
   type PrivateV2Server,
@@ -85,6 +92,20 @@ function pluginActivationUnavailableError(): Error {
   return error;
 }
 
+const activationDefaultModel: V2ModelInfo = {
+  id: "activation-model",
+  providerID: "activation-provider",
+  modelID: "activation-model",
+  name: "Activation Model",
+  time: { released: 1 },
+  limit: { context: 100, output: 20 },
+  capabilities: { input: ["text"], output: ["text"], tools: false },
+  cost: [],
+  enabled: true,
+  status: "active",
+  variants: [],
+};
+
 function getPrivateOverlay(options: PrivateV2ServerOptions | undefined): Record<string, unknown> {
   return JSON.parse(options?.environment.OPENCODE_CONFIG_CONTENT ?? "{}") as Record<string, unknown>;
 }
@@ -137,7 +158,8 @@ function createScribeContextStatusAgent(lines: string[]): OpenCodeAgent {
 
 async function connectScribeContextStatusAgent(agent: OpenCodeAgent): Promise<void> {
   const location = { directory: integrationLaunchConfiguration.workspacePath };
-  mockNativeClient.model.default.mockResolvedValue({ location, data: null });
+  mockNativeClient.model.default.mockResolvedValue({ location, data: activationDefaultModel });
+  mockNativeClient.model.list.mockResolvedValue({ location, data: [] });
   mockNativeClient.agent.list.mockResolvedValue({ location, data: [] });
   await agent.connect();
   await agent.getAgents();
@@ -506,7 +528,7 @@ describe("OpenCodeAgent", () => {
     mockNativeClient.mcp.list.mockResolvedValue({ location: catalogLocation, data: [] });
     mockNativeClient.integration.list.mockResolvedValue({ location: catalogLocation, data: [] });
     mockNativeClient.model.list.mockResolvedValue({ location: catalogLocation, data: [] });
-    mockNativeClient.model.default.mockResolvedValue({ location: catalogLocation, data: null });
+    mockNativeClient.model.default.mockResolvedValue({ location: catalogLocation, data: activationDefaultModel });
     mockNativeClient.agent.list.mockResolvedValue({ location: catalogLocation, data: [] });
     mockNativeClient.skill.list.mockResolvedValue({ location: catalogLocation, data: [] });
     const validSession = {
@@ -615,6 +637,7 @@ describe("OpenCodeAgent", () => {
       await configured.connect();
       const location = { directory: integrationLaunchConfiguration.workspacePath };
       mockNativeClient.model.default.mockResolvedValue({ location, data: effectiveDefaultModel });
+      mockNativeClient.model.list.mockResolvedValue({ location, data: [] });
       mockNativeClient.agent.get.mockResolvedValue({ location, data: expectedRestrictedAgent() });
       mockNativeClient.session.create.mockResolvedValue({
         id: "ses_review_session",
@@ -650,7 +673,7 @@ describe("OpenCodeAgent", () => {
         expect.anything(),
       );
       expect(mockNativeClient.config.get).not.toHaveBeenCalled();
-      expect(mockNativeClient.model.list).not.toHaveBeenCalled();
+      expect(mockNativeClient.model.list).toHaveBeenCalledOnce();
       expect(mockNativeClient.provider.list).not.toHaveBeenCalled();
       await configured.stopForReconnect();
     });
@@ -668,10 +691,14 @@ describe("OpenCodeAgent", () => {
         location: { directory: integrationLaunchConfiguration.workspacePath },
         data,
       });
+      mockNativeClient.model.list.mockResolvedValue({
+        location: { directory: integrationLaunchConfiguration.workspacePath },
+        data: data === null ? [activationDefaultModel] : [],
+      });
 
       await expect(configured.createRestrictedReviewProviderForNativeDefault()).resolves.toEqual({ ok: false, reason });
       expect(mockNativeClient.agent.get).not.toHaveBeenCalled();
-      expect(mockNativeClient.model.list).not.toHaveBeenCalled();
+      expect(mockNativeClient.model.list).toHaveBeenCalledOnce();
       await configured.stopForReconnect();
     });
 
@@ -852,7 +879,7 @@ describe("OpenCodeAgent", () => {
         args: ["serve", "--hostname", "127.0.0.1", "--port", "0"],
         shell: false,
         cwd: process.cwd(),
-        expectedVersion: "2.1.3",
+        expectedVersion: "2.6.3",
         versionPolicy: "stable-v2-forward",
       });
       expect(getPrivateOverlay(mockStartPrivateV2Server.mock.calls[0]?.[0])).toHaveProperty("agents.scout");
@@ -958,7 +985,7 @@ describe("OpenCodeAgent", () => {
         ],
         cwd: "/workspace/with spaces/'quotes'",
         shell: false,
-        expectedVersion: "2.1.3",
+        expectedVersion: "2.6.3",
         versionPolicy: "stable-v2-forward",
       });
       expect(getPrivateOverlay(launchOptions).mcp).toEqual({ "context-mode": { enabled: true } });
@@ -1160,7 +1187,11 @@ describe("OpenCodeAgent", () => {
     });
 
     it("should create server with port 0 and Scout config overlay", async () => {
-      await agent.connect();
+      const configuredAgent = new OpenCodeAgent({
+        ...integrationLaunchConfiguration,
+        mcpPrefs: { firecrawl: true, "context-mode": true, "paper-search": true },
+      });
+      await configuredAgent.connect();
 
       const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
       expect(options).toBeDefined();
@@ -1238,6 +1269,7 @@ describe("OpenCodeAgent", () => {
         baseUrl: "http://127.0.0.1:12345",
         headers: { authorization: "Basic test-private-credential" },
       });
+      configuredAgent.disconnect();
     });
 
     it("serializes only opaque inherited plugin sources alongside the companion overlay", async () => {
@@ -1988,14 +2020,31 @@ describe("OpenCodeAgent", () => {
     });
 
     it("should constrain Build-backed Write to the effective report tools", async () => {
-      await agent.connect();
+      const configuredAgent = new OpenCodeAgent({
+        ...integrationLaunchConfiguration,
+        mcpPrefs: { firecrawl: true, "context-mode": true, "paper-search": true },
+      });
+      await configuredAgent.connect();
 
       const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
       expect(options).toBeDefined();
       if (!options) throw new Error("Expected companion server options");
       const config = getPrivateOverlay(options);
       const agents = getNativeAgents(config ?? {});
-      const allowedTools = ["read", "glob", "grep", "list", "webfetch", "websearch", "edit", "execute"];
+      const allowedTools = [
+        "read",
+        "glob",
+        "grep",
+        "list",
+        "webfetch",
+        "websearch",
+        "edit",
+        "execute",
+        "ctx_*",
+        "context-mode_*",
+        "firecrawl_*",
+        "paper-search_*",
+      ];
       const deniedTools = ["bash", "task", "question", "todowrite", "skill"];
 
       expect(nativePermissionEffect(agents.build, "unknown_tool")).toBe("deny");
@@ -2018,10 +2067,10 @@ describe("OpenCodeAgent", () => {
         "websearch",
         "question",
         "execute",
-        "firecrawl_*",
-        "context-mode_*",
-        "paper-search_*",
         "ctx_*",
+        "context-mode_*",
+        "firecrawl_*",
+        "paper-search_*",
       ]);
       expect(
         agents.scout.permissions
@@ -2029,6 +2078,86 @@ describe("OpenCodeAgent", () => {
           .map((rule) => rule.resource)
           .sort(),
       ).toEqual(["chat-research-worker", "chat-reasoning-critic", "chat-reasoning-verifier"].sort());
+      configuredAgent.disconnect();
+    });
+
+    it("applies selected MCP namespaces to each role without widening native tool boundaries", async () => {
+      const selectedPatterns = ["bash_*", "context-mode_*", "my_server__*", "pdf-reader_*", "task_*"];
+      const configuredAgent = new OpenCodeAgent({
+        ...integrationLaunchConfiguration,
+        mcpPrefs: {
+          bash: true,
+          "context-mode": true,
+          "my server!": true,
+          "pdf-reader": true,
+          task: true,
+          unticked: false,
+        },
+      });
+      await configuredAgent.connect();
+
+      const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
+      if (!options) throw new Error("Expected companion server options");
+      const agents = getNativeAgents(getPrivateOverlay(options));
+      const roles = [agents.scout, agents["chat-research-worker"], agents.build];
+
+      for (const role of roles) {
+        expect(
+          role.permissions
+            .filter((rule) => selectedPatterns.includes(rule.action) && rule.effect === "allow")
+            .map((rule) => rule.action),
+        ).toEqual(selectedPatterns);
+        expect(role.permissions.filter((rule) => rule.action === "ctx_*" && rule.effect === "allow")).toHaveLength(1);
+        expect(nativePermissionEffect(role, "ctx_search")).toBe("allow");
+        expect(nativePermissionEffect(role, "unticked_tool")).toBe("deny");
+        expect(nativePermissionEffect(role, "bash")).toBe("deny");
+        expect(nativePermissionEffect(role, "task")).toBe("deny");
+        expect(nativePermissionEffect(role, "shell")).toBe("deny");
+        expect(nativePermissionEffect(role, "bash_exec")).toBe("allow");
+        expect(nativePermissionEffect(role, "task_delegate")).toBe("allow");
+      }
+      expect(nativePermissionEffect(agents.scout, "edit")).toBe("deny");
+      expect(nativePermissionEffect(agents["chat-research-worker"], "edit")).toBe("deny");
+      expect(nativePermissionEffect(agents.build, "edit")).toBe("allow");
+      expect(nativePermissionEffect(agents.scout, "subagent", "arbitrary-agent")).toBe("deny");
+      expect(nativePermissionEffect(agents["chat-research-worker"], "subagent", "arbitrary-agent")).toBe("deny");
+      expect(nativePermissionEffect(agents.build, "subagent", "chat-research-worker")).toBe("deny");
+      expect(nativePermissionEffect(agents.build, "unknown_tool")).toBe("deny");
+      configuredAgent.disconnect();
+    });
+
+    it("keeps native Context Mode plugin tools available to all roles without MCP selections", async () => {
+      const configuredAgent = new OpenCodeAgent(integrationLaunchConfiguration);
+      await configuredAgent.connect();
+
+      const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
+      if (!options) throw new Error("Expected companion server options");
+      const agents = getNativeAgents(getPrivateOverlay(options));
+      for (const role of [agents.scout, agents["chat-research-worker"], agents.build]) {
+        expect(role.permissions).toContainEqual({ action: "ctx_*", resource: "*", effect: "allow" });
+        expect(nativePermissionEffect(role, "ctx_search")).toBe("allow");
+      }
+
+      configuredAgent.disconnect();
+    });
+
+    it("does not grant the reserved Hindsight namespace through MCP preferences", async () => {
+      const configuredAgent = new OpenCodeAgent({
+        ...integrationLaunchConfiguration,
+        mcpPrefs: { hindsight: true },
+      });
+      await configuredAgent.connect();
+
+      const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
+      if (!options) throw new Error("Expected companion server options");
+      const agents = getNativeAgents(getPrivateOverlay(options));
+      for (const role of [agents.scout, agents["chat-research-worker"], agents.build]) {
+        expect(role.permissions).not.toContainEqual({ action: "hindsight_*", resource: "*", effect: "allow" });
+      }
+      expect(nativePermissionEffect(agents["chat-research-worker"], "hindsight_reflect")).toBe("deny");
+      expect(nativePermissionEffect(agents["chat-research-worker"], "hindsight_mcp_tool")).toBe("deny");
+
+      configuredAgent.disconnect();
     });
 
     it("should merge full Hindsight recall and reflect allows into Scout and Write", async () => {
@@ -2141,6 +2270,7 @@ describe("OpenCodeAgent", () => {
       const configuredAgent = new OpenCodeAgent({
         ...integrationLaunchConfiguration,
         pluginSources: ["user-plugin", { package: "plugin-with-options", options: { secret: "opaque" } }],
+        mcpPrefs: { firecrawl: true, "context-mode": true, "paper-search": true },
       });
       await configuredAgent.connect();
 
@@ -2155,10 +2285,10 @@ describe("OpenCodeAgent", () => {
         "webfetch",
         "websearch",
         "execute",
-        "firecrawl_*",
-        "context-mode_*",
-        "paper-search_*",
         "ctx_*",
+        "context-mode_*",
+        "firecrawl_*",
+        "paper-search_*",
       ];
       const deniedTools = [
         "edit",
@@ -2191,7 +2321,7 @@ describe("OpenCodeAgent", () => {
       expect(worker.permissions.some((rule) => rule.action === "context_mode_*")).toBe(false);
       expect(worker.permissions.some((rule) => rule.action === "paper_search_*")).toBe(false);
       expect(agents.scout.permissions.some((rule) => rule.action === "context_mode_*")).toBe(false);
-      expect(nativePermissionEffect(agents.build, "ctx_search")).toBe("deny");
+      expect(nativePermissionEffect(agents.build, "ctx_search")).toBe("allow");
       expect(nativePermissionEffect(agents.scout, "edit")).toBe("deny");
       expect(nativePermissionEffect(agents.scout, "bash")).toBe("deny");
       for (const tool of deniedTools.filter((tool) => tool !== "edit" && tool !== "bash" && tool !== "task")) {
@@ -2484,9 +2614,12 @@ describe("OpenCodeAgent", () => {
           mockNativeClient.provider.list.mockResolvedValue({ location: nativeLocation, data: [] });
           mockNativeClient.integration.list.mockResolvedValue({ location: nativeLocation, data: [] });
           mockNativeClient.model.list.mockResolvedValue({ location: nativeLocation, data: [] });
-          mockNativeClient.model.default.mockResolvedValue({ location: nativeLocation, data: null });
+          mockNativeClient.model.default.mockResolvedValue({ location: nativeLocation, data: activationDefaultModel });
           mockNativeMcpStatus([], "/workspace/project");
-          await expect(sandboxedAgent.getProviders()).resolves.toEqual({ providers: [], default: {} });
+          await expect(sandboxedAgent.getProviders()).resolves.toEqual({
+            providers: [],
+            default: { "activation-provider": "activation-model" },
+          });
           await expect(sandboxedAgent.connectMcp("remoteMcp")).resolves.toBeUndefined();
           await expect(sandboxedAgent.connectMcp("localMcp")).resolves.toBeUndefined();
           await expect(sandboxedAgent.getMcpStatus()).resolves.toEqual({});
@@ -2616,7 +2749,7 @@ describe("OpenCodeAgent", () => {
         command: "sandboxed-command",
         cwd: "/workspace/project",
         shell: true,
-        expectedVersion: "2.1.3",
+        expectedVersion: "2.6.3",
         versionPolicy: "stable-v2-forward",
         environment: expect.objectContaining({ OPENCODE_CONFIG_CONTENT: expect.any(String) }),
       });
@@ -2871,6 +3004,86 @@ describe("OpenCodeAgent", () => {
       await agent.connect();
       expect(agent.getServerUrl()).toBe("http://127.0.0.1:12345");
     });
+  });
+
+  it("grants exact recall with retention disabled only to Scout and Build", async () => {
+    const resolution = {
+      packageName: "@vectorize-io/hindsight-coding-agents",
+      pluginReference: "@vectorize-io/hindsight-coding-agents",
+      runtimePaths: [],
+      configurationPaths: [],
+    } as const;
+    const policy = { enabled: false, requireConfirmation: true, automaticSessionRetention: false } as const;
+    const result = buildHindsightCompanionIntegration(
+      {
+        id: "hindsight",
+        displayName: "Hindsight",
+        state: "available",
+        capabilities: { retain: true, recall: true, reflect: true, automaticSessionRetention: true },
+      },
+      HINDSIGHT_APPROVED_TOOL_IDS,
+      resolution,
+      policy,
+      "nono",
+    );
+    const integration = result.integration;
+    if (!integration) throw new Error("Expected approved Hindsight integration");
+
+    const { child, stdout } = createSandboxChild();
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      queueMicrotask(() => stdout.emit("data", "http://127.0.0.1:4567\n"));
+      return child as never;
+    });
+    const integratedAgent = new OpenCodeAgent({
+      ...integrationLaunchConfiguration,
+      backend: "nono",
+      nono: { executablePath: "/opt/nono", profile: "opencode" },
+      sandbox: { ...integrationLaunchConfiguration.sandbox, mode: "on", enabled: true },
+      hindsightCompanionIntegration: integration,
+      memoryRetentionPolicy: policy,
+    });
+    await integratedAgent.connect();
+
+    const spawnOptions = mockStartPrivateV2Server.mock.calls[0]?.[0];
+    if (!spawnOptions) throw new Error("Expected nono spawn options");
+    const overlay = getPrivateOverlay(spawnOptions);
+    const agents = getNativeAgents(overlay);
+    for (const toolId of HINDSIGHT_RECALL_TOOL_IDS) {
+      expect(nativePermissionEffect(agents.scout, toolId)).toBe("allow");
+      expect(nativePermissionEffect(agents.build, toolId)).toBe("allow");
+    }
+    for (const toolId of ["hindsight_ingest_document", "hindsight_capture_initiative"]) {
+      expect(nativePermissionEffect(agents.scout, toolId)).toBe("deny");
+      expect(nativePermissionEffect(agents.build, toolId)).toBe("deny");
+    }
+    expect(agents["chat-research-worker"].permissions.filter((rule) => rule.action.startsWith("hindsight_"))).toEqual(
+      [],
+    );
+    for (const toolId of HINDSIGHT_APPROVED_TOOL_IDS) {
+      expect(nativePermissionEffect(agents["chat-research-worker"], toolId)).toBe("deny");
+    }
+    expect(agents.scout.permissions.some((rule) => rule.action === "hindsight_*")).toBe(false);
+    expect(agents.build.permissions.some((rule) => rule.action === "hindsight_*")).toBe(false);
+    expect((spawnOptions.environment as Record<string, string>)[HINDSIGHT_DISABLE_HOOKS_ENV]).toBe("1");
+    integratedAgent.disconnect();
+  });
+
+  it("does not grant Hindsight permissions without a resolution-backed integration", async () => {
+    const configuredAgent = new OpenCodeAgent(integrationLaunchConfiguration);
+    await configuredAgent.connect();
+
+    const options = vi.mocked(startPrivateV2Server).mock.calls[0]?.[0];
+    if (!options) throw new Error("Expected companion server options");
+    const agents = getNativeAgents(getPrivateOverlay(options));
+    for (const role of [agents.scout, agents.build, agents["chat-research-worker"]]) {
+      for (const toolId of HINDSIGHT_APPROVED_TOOL_IDS) {
+        expect(nativePermissionEffect(role, toolId)).toBe("deny");
+      }
+      expect(role.permissions.some((rule) => rule.action === "hindsight_*")).toBe(false);
+    }
+    await expect(configuredAgent.getToolIds()).resolves.toEqual([]);
+    expect(mockNativeClient.plugin.list).not.toHaveBeenCalled();
+    configuredAgent.disconnect();
   });
 
   it("should merge only the confirmation-gated retention permission into Scout and Build", async () => {
@@ -4427,6 +4640,80 @@ describe("OpenCodeAgent", () => {
       await agent.sendMessage("sess-1", "Hello");
       expect(mockNativeClient.session.prompt).toHaveBeenCalledWith({ sessionID: "sess-1", text: "Hello" });
       expect(mockNativeClient.session.prompt).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends extracted documents as inline file parts without changing user-authored prompt text", async () => {
+      await agent.connect();
+      const attachmentText = "--- Attached file: report.docx (extracted text) ---\nQuarterly results.";
+      const attachmentData = Buffer.from(attachmentText, "utf8").toString("base64");
+      const admission: SessionInboxUser = {
+        id: "inbox-extracted-document",
+        sessionID: "sess-1",
+        time: { created: 1 },
+        type: "user",
+        payload: {
+          text: "Summarize this document.",
+          files: [
+            {
+              data: attachmentData,
+              mime: "text/plain",
+              source: { type: "inline" },
+              name: "report.docx.txt",
+              description: "Extracted text from report.docx",
+            },
+          ],
+        },
+        delivery: "steer",
+      };
+      mockNativeClient.session.prompt.mockResolvedValueOnce(admission);
+      const events: AgentEvent[] = [];
+      agent.onEvent((event) => events.push(event));
+
+      await agent.sendMessage("sess-1", "Summarize this document.", {
+        extractedAttachments: [{ name: "report.docx", text: attachmentText }],
+      });
+
+      expect(mockNativeClient.session.prompt).toHaveBeenCalledWith({
+        sessionID: "sess-1",
+        text: "Summarize this document.",
+        files: [
+          {
+            uri: `data:text/plain;base64,${attachmentData}`,
+            source: { type: "inline" },
+            name: "report.docx.txt",
+            description: "Extracted text from report.docx",
+          },
+        ],
+      });
+      expect(events).toContainEqual({
+        type: "message.part.updated",
+        properties: {
+          sessionID: "sess-1",
+          part: {
+            id: "v2:text:inbox-extracted-document:0",
+            sessionID: "sess-1",
+            messageID: "inbox-extracted-document",
+            type: "text",
+            text: "Summarize this document.",
+          },
+        },
+      });
+      expect(events).toContainEqual({
+        type: "message.part.updated",
+        properties: {
+          sessionID: "sess-1",
+          part: {
+            id: "v2:file:inbox-extracted-document:0",
+            sessionID: "sess-1",
+            messageID: "inbox-extracted-document",
+            type: "file",
+            url: `data:text/plain;base64,${attachmentData}`,
+            filename: "report.docx.txt",
+            mime: "text/plain",
+            description: "Extracted text from report.docx",
+          },
+        },
+      });
     });
 
     it("publishes the server-admitted user message and stable text part without loading history", async () => {
@@ -7141,6 +7428,134 @@ describe("OpenCodeAgent", () => {
       expect(agent.getPluginActivationStatus()).toBe("ready");
     });
 
+    it("retries a null default and empty list until the provider catalog populates", async () => {
+      vi.useFakeTimers();
+      const diagnostics: string[] = [];
+      const configured = createDiagnosticAgent(diagnostics);
+      const location = { directory: process.cwd() };
+      mockNativeClient.model.default
+        .mockResolvedValueOnce({ location, data: null })
+        .mockResolvedValueOnce({ location, data: null })
+        .mockResolvedValue({ location, data: activationDefaultModel });
+      mockNativeClient.model.list
+        .mockResolvedValueOnce({ location, data: [] })
+        .mockResolvedValueOnce({ location, data: [] })
+        .mockResolvedValue({ location, data: [activationDefaultModel] });
+      mockNativeClient.provider.list.mockResolvedValue({
+        location,
+        data: [{ id: "activation-provider", name: "Activation Provider", activation: "enabled" }],
+      });
+
+      try {
+        await configured.connect();
+        const pending = configured.getProviders();
+        await vi.advanceTimersByTimeAsync(750);
+        const result = await pending;
+
+        expect(result.default).toEqual({ "activation-provider": "activation-model" });
+        expect(result.providers[0]?.models["activation-model"]?.name).toBe("Activation Model");
+        expect(mockNativeClient.model.default).toHaveBeenCalledTimes(4);
+        expect(mockNativeClient.model.list).toHaveBeenCalledTimes(4);
+        expect(diagnostics).toContain("[opencode-chat] plugin activation state=ready attempt=3/8");
+        expect(configured.getPluginActivationStatus()).toBe("ready");
+      } finally {
+        configured.disconnect();
+        vi.useRealTimers();
+      }
+    });
+
+    it("treats a populated list with a null default as ready in one barrier attempt", async () => {
+      const diagnostics: string[] = [];
+      const configured = createDiagnosticAgent(diagnostics);
+      const location = { directory: process.cwd() };
+      mockNativeClient.model.default.mockResolvedValue({ location, data: null });
+      mockNativeClient.model.list.mockResolvedValue({ location, data: [activationDefaultModel] });
+      mockNativeClient.provider.list.mockResolvedValue({
+        location,
+        data: [{ id: "activation-provider", name: "Activation Provider", activation: "enabled" }],
+      });
+
+      try {
+        await configured.connect();
+        const result = await configured.getProviders();
+
+        expect(result.default).toEqual({});
+        expect(result.providers[0]?.models["activation-model"]?.name).toBe("Activation Model");
+        expect(mockNativeClient.model.default).toHaveBeenCalledTimes(2);
+        expect(mockNativeClient.model.list).toHaveBeenCalledTimes(2);
+        expect(diagnostics.filter((line) => line.includes("plugin activation state=awaiting"))).toHaveLength(1);
+        expect(diagnostics).toContain("[opencode-chat] plugin activation state=ready attempt=1/8");
+        expect(configured.getPluginActivationStatus()).toBe("ready");
+      } finally {
+        configured.disconnect();
+      }
+    });
+
+    it("returns an uncached empty catalog after the deadline and re-reads on the next call", async () => {
+      vi.useFakeTimers();
+      const diagnostics: string[] = [];
+      const configured = createDiagnosticAgent(diagnostics);
+      const location = { directory: process.cwd() };
+      mockNativeClient.model.default.mockResolvedValue({ location, data: null });
+      mockNativeClient.model.list.mockResolvedValue({ location, data: [] });
+
+      try {
+        await configured.connect();
+        const pending = configured.getProviders();
+        await vi.advanceTimersByTimeAsync(18_000);
+        await expect(pending).resolves.toEqual({ providers: [], default: {} });
+
+        expect(configured.getPluginActivationStatus()).toBe("catalog-empty");
+        expect(mockNativeClient.model.default).toHaveBeenCalledTimes(8);
+        expect(mockNativeClient.model.list).toHaveBeenCalledTimes(8);
+        expect(diagnostics).toContain("[opencode-chat] plugin activation state=catalog-empty attempts=8");
+        expect(diagnostics.filter((line) => line.includes("plugin activation state=retry"))).toEqual([
+          "[opencode-chat] plugin activation state=retry attempt=1/8 delay-ms=250",
+          "[opencode-chat] plugin activation state=retry attempt=2/8 delay-ms=500",
+          "[opencode-chat] plugin activation state=retry attempt=3/8 delay-ms=1000",
+          "[opencode-chat] plugin activation state=retry attempt=4/8 delay-ms=2000",
+          "[opencode-chat] plugin activation state=retry attempt=5/8 delay-ms=4000",
+          "[opencode-chat] plugin activation state=retry attempt=6/8 delay-ms=4000",
+          "[opencode-chat] plugin activation state=retry attempt=7/8 delay-ms=4000",
+          "[opencode-chat] plugin activation state=retry attempt=8/8 delay-ms=2250",
+        ]);
+
+        mockNativeClient.model.default.mockResolvedValue({ location, data: activationDefaultModel });
+        mockNativeClient.model.list.mockResolvedValue({ location, data: [activationDefaultModel] });
+        mockNativeClient.provider.list.mockResolvedValue({
+          location,
+          data: [{ id: "activation-provider", name: "Activation Provider", activation: "enabled" }],
+        });
+
+        await expect(configured.getProviders()).resolves.toMatchObject({
+          default: { "activation-provider": "activation-model" },
+          providers: [{ id: "activation-provider" }],
+        });
+        expect(mockNativeClient.model.default).toHaveBeenCalledTimes(10);
+        expect(mockNativeClient.model.list).toHaveBeenCalledTimes(10);
+        expect(configured.getPluginActivationStatus()).toBe("ready");
+      } finally {
+        configured.disconnect();
+        vi.useRealTimers();
+      }
+    });
+
+    it("preserves model-list request errors instead of treating them as an empty catalog", async () => {
+      const networkError = new Error("model catalog request failed");
+      mockNativeClient.model.default.mockResolvedValue({
+        location: { directory: process.cwd() },
+        data: null,
+      });
+      mockNativeClient.model.list.mockRejectedValue(networkError);
+      await agent.connect();
+
+      await expect(agent.getProviders()).rejects.toBe(networkError);
+
+      expect(mockNativeClient.model.default).toHaveBeenCalledTimes(1);
+      expect(mockNativeClient.model.list).toHaveBeenCalledTimes(1);
+      expect(agent.getPluginActivationStatus()).toBe("failed");
+    });
+
     it("fails closed after three native activation failures and keeps the exhausted result inspectable", async () => {
       const activationError = pluginActivationUnavailableError();
       mockNativeClient.model.default.mockRejectedValue(activationError);
@@ -7165,7 +7580,7 @@ describe("OpenCodeAgent", () => {
       expect(agent.getPluginActivationStatus()).toBe("exhausted");
       expect(mockNativeClient.skill.list).not.toHaveBeenCalled();
 
-      mockNativeClient.model.default.mockResolvedValue({ location, data: null });
+      mockNativeClient.model.default.mockResolvedValue({ location, data: activationDefaultModel });
       await expect(agent.getSkills()).resolves.toEqual([]);
 
       expect(mockNativeClient.model.default).toHaveBeenCalledTimes(4);
@@ -7291,7 +7706,7 @@ describe("OpenCodeAgent", () => {
         expect(mockNativeClient.skill.list).not.toHaveBeenCalled();
         expect(mockNativeClient.plugin.list).not.toHaveBeenCalled();
 
-        releaseActivation({ location, data: null });
+        releaseActivation({ location, data: activationDefaultModel });
         await expect(Promise.all(catalogs)).resolves.toBeDefined();
 
         expect(mockNativeClient.model.default).toHaveBeenCalledTimes(2);
@@ -7426,6 +7841,7 @@ describe("OpenCodeAgent", () => {
                 limit: { context: 100, output: 20 },
                 status: "active",
                 attachment: true,
+                inputModalities: ["text", "image"],
                 reasoning: true,
                 temperature: true,
                 tool_call: true,
@@ -7453,10 +7869,10 @@ describe("OpenCodeAgent", () => {
       expect(mockNativeClient.model.list).not.toHaveBeenCalled();
       expect(mockNativeClient.provider.list).not.toHaveBeenCalled();
       expect(mockNativeClient.integration.list).not.toHaveBeenCalled();
-      releaseActivation({ location: loc, data: null });
+      releaseActivation({ location: loc, data: activationDefaultModel });
       await pending;
       expect(mockNativeClient.model.default).toHaveBeenCalledTimes(2);
-      expect(mockNativeClient.model.list).toHaveBeenCalledTimes(1);
+      expect(mockNativeClient.model.list).toHaveBeenCalledTimes(2);
       expect(mockNativeClient.provider.list).toHaveBeenCalledTimes(1);
       expect(mockNativeClient.integration.list).toHaveBeenCalledTimes(1);
     });
@@ -9703,7 +10119,8 @@ describe("OpenCodeAgent", () => {
       responseLocation: unknown = location,
     ): Promise<OpenCodeAgent> {
       mockNativeClient.plugin.list.mockResolvedValue({ location: responseLocation, data });
-      mockNativeClient.model.default.mockResolvedValue({ location, data: null });
+      mockNativeClient.model.default.mockResolvedValue({ location, data: activationDefaultModel });
+      mockNativeClient.model.list.mockResolvedValue({ location, data: [] });
       const configured = new OpenCodeAgent({
         ...integrationLaunchConfiguration,
         ...(integration ? { hindsightCompanionIntegration: integration } : {}),
@@ -9722,7 +10139,11 @@ describe("OpenCodeAgent", () => {
       const order: string[] = [];
       mockNativeClient.model.default.mockImplementation(async () => {
         order.push("model.default");
-        return { location, data: null };
+        return { location, data: activationDefaultModel };
+      });
+      mockNativeClient.model.list.mockImplementation(async () => {
+        order.push("model.list");
+        return { location, data: [] };
       });
       mockNativeClient.plugin.list.mockImplementation(async () => {
         order.push("plugin.list");
@@ -9731,7 +10152,7 @@ describe("OpenCodeAgent", () => {
 
       await configured.getToolIds();
 
-      expect(order).toEqual(["model.default", "plugin.list"]);
+      expect(order).toEqual(["model.default", "model.list", "plugin.list"]);
     });
 
     it("returns the fixed reviewed tool set when the approved package plugin is active", async () => {
@@ -10212,6 +10633,36 @@ describe("OpenCodeAgent", () => {
   // ============================================================
 
   describe("native V2 event subscription", () => {
+    it("coarsens workspace catalog updates and ignores updates for other directories", async () => {
+      const stream = useControlledStream();
+      const listener = vi.fn();
+      agent.onEvent(listener);
+      await agent.connect();
+
+      for (const type of ["provider.updated", "model.updated", "agent.updated"] as const) {
+        stream.push({
+          type,
+          location: { directory: process.cwd(), workspaceID: "workspace-current" },
+          data: { secret: "native-catalog-payload" },
+        });
+      }
+      stream.push({
+        type: "model.updated",
+        location: { directory: "/another/workspace" },
+        data: { secret: "foreign-catalog-payload" },
+      });
+      stream.push({
+        type: "provider.updated",
+        data: { secret: "locationless-catalog-payload" },
+      });
+
+      await vi.waitFor(() => expect(listener).toHaveBeenCalledTimes(4));
+      expect(listener.mock.calls.map(([event]) => event)).toEqual(
+        Array.from({ length: 4 }, () => ({ type: "catalog.changed", properties: {} })),
+      );
+      expect(JSON.stringify(listener.mock.calls)).not.toContain("catalog-payload");
+    });
+
     it("refreshes native created sessions from an authoritative snapshot using the stream signal", async () => {
       const stream = useControlledStream();
       const listener = vi.fn();

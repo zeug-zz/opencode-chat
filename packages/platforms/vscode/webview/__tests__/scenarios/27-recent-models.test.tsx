@@ -126,6 +126,8 @@ describe("モデルセレクターの Recent セクション", () => {
     });
     await sendExtMessage({ type: "activeSession", session: createSession({ id: "s1" }) });
 
+    expect(screen.getByText("GPT-5.4")).toBeInTheDocument();
+
     // Open the selector
     fireEvent.click(container.querySelector(".button")!);
 

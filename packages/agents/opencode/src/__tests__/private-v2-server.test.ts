@@ -213,11 +213,11 @@ describe("startPrivateV2Server", () => {
     expect(harness.terminateProcessGroup).toHaveBeenCalled();
   });
 
-  it.each(["2.1.3", "2.1.4", "2.2.0", "2.99.0"])(
+  it.each(["2.5.0", "2.5.1", "2.6.3", "2.9.0"])(
     "accepts canonical stable OpenCode V2 %s under the forward policy",
     async (version) => {
       const harness = createHarness({
-        expectedVersion: "2.1.3",
+        expectedVersion: "2.6.3",
         versionPolicy: "stable-v2-forward",
         info: { version, pid: PID, urls: [SERVER_URL] },
       });
@@ -229,13 +229,14 @@ describe("startPrivateV2Server", () => {
   );
 
   it.each([
-    "2.1.2",
+    "2.1.3",
+    "2.4.9",
     "1.0.0",
     "3.0.0",
     "2.01.3",
     "v2.2.0",
-    "2.1.3-beta.1",
-    "2.1.3+build.1",
+    "2.6.3-beta.1",
+    "2.6.3+build.1",
     "2.999999999999999999999999.0",
     "2.1.9007199254740992",
     "2.2",
@@ -243,19 +244,19 @@ describe("startPrivateV2Server", () => {
     "2.2.0; secret=do-not-echo",
   ])("rejects unsupported or ambiguous forward-policy version %s", async (version) => {
     const harness = createHarness({
-      expectedVersion: "2.1.3",
+      expectedVersion: "2.6.3",
       versionPolicy: "stable-v2-forward",
       info: { version, pid: PID, urls: [SERVER_URL] },
     });
     const error = await harness.start().catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(PrivateV2ServerError);
     expect((error as PrivateV2ServerError).code).toBe("version-mismatch");
-    expect((error as Error).message).toContain("Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0");
+    expect((error as Error).message).toContain("Scribe requires stable OpenCode V2 >=2.5.0 and <3.0.0");
     if (version !== "3.0.0") expect((error as Error).message).not.toContain(version);
     expect(harness.terminateProcessGroup).toHaveBeenCalled();
   });
 
-  it.each(["2.1.2", "2.01.3", "3.0.0", "2.1.3; secret=do-not-echo"])(
+  it.each(["2.4.9", "2.01.3", "3.0.0", "2.6.3; secret=do-not-echo"])(
     "rejects an invalid forward-policy baseline %s before spawning",
     async (expectedVersion) => {
       const harness = createHarness({
@@ -265,7 +266,7 @@ describe("startPrivateV2Server", () => {
       const error = await harness.start().catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(PrivateV2ServerError);
       expect((error as PrivateV2ServerError).code).toBe("version-mismatch");
-      expect((error as Error).message).toContain("Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0");
+      expect((error as Error).message).toContain("Scribe requires stable OpenCode V2 >=2.5.0 and <3.0.0");
       if (expectedVersion !== "3.0.0") expect((error as Error).message).not.toContain(expectedVersion);
       expect(harness.spawnProcess).not.toHaveBeenCalled();
       expect(harness.terminateProcessGroup).not.toHaveBeenCalled();
@@ -277,7 +278,7 @@ describe("startPrivateV2Server", () => {
     [{ info: { version: "2.2.0", pid: PID + 1, urls: [SERVER_URL] } }, "identity-mismatch"],
     [
       {
-        info: { version: "2.2.0", pid: PID, urls: [SERVER_URL] },
+        info: { version: "2.6.3", pid: PID, urls: [SERVER_URL] },
         location: { directory: "/workspace/other" },
       },
       "location-mismatch",
@@ -285,7 +286,7 @@ describe("startPrivateV2Server", () => {
   ] as const)("keeps private auth and identity checks for eligible newer versions (%s)", async (config, expected) => {
     const harness = createHarness({
       ...config,
-      expectedVersion: "2.1.3",
+      expectedVersion: "2.6.3",
       versionPolicy: "stable-v2-forward",
     });
     expect(await codeOf(harness.start())).toBe(expected);

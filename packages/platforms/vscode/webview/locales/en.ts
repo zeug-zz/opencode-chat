@@ -1,3 +1,5 @@
+import type { AttachmentReadFailureReason } from "@opencode-chat/core";
+
 export const en = {
   // ChatHeader
   "header.sessions": "Sessions",
@@ -39,6 +41,19 @@ export const en = {
   "message.toggleThought": "Toggle thought details",
   "message.copyMarkdown": "Copy Markdown",
   "message.moreActions": "More actions",
+
+  // Attachments
+  "attachment.cannotRead": (fileName: string, reason: AttachmentReadFailureReason) => {
+    const details: Record<AttachmentReadFailureReason, string> = {
+      "cannot-read": "the document could not be read",
+      "no-text": "no extractable text was found",
+      "too-large": "the file exceeds the 20 MiB limit",
+      "too-long": "extracted text exceeds the 500,000-character limit",
+      timeout: "text extraction timed out",
+    };
+    return `Could not read attachment "${fileName}": ${details[reason]}.`;
+  },
+  "attachment.dismiss": "Dismiss",
 
   // MessagesArea
   "checkpoint.revertTitle": "Revert to this point",

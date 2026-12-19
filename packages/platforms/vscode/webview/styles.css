@@ -101,3 +101,22 @@ body {
   flex-direction: column;
   height: 100%;
 }
+
+.attachment-notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  color: var(--vscode-inputValidation-warningForeground, var(--vscode-foreground));
+  background: var(--vscode-inputValidation-warningBackground, var(--vscode-editor-background));
+  border-bottom: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-panel-border));
+}
+
+.attachment-notice button {
+  flex: 0 0 auto;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}

@@ -42,6 +42,18 @@ export const ru: LocaleSchema = {
   "message.copyMarkdown": "Копировать Markdown",
   "message.moreActions": "More actions",
 
+  "attachment.cannotRead": (fileName, reason) => {
+    const details = {
+      "cannot-read": "не удалось прочитать документ",
+      "no-text": "не найден извлекаемый текст",
+      "too-large": "размер файла превышает 20 МиБ",
+      "too-long": "извлечённый текст превышает лимит в 500 000 символов",
+      timeout: "время извлечения текста истекло",
+    };
+    return `Не удалось прочитать вложение «${fileName}»: ${details[reason]}.`;
+  },
+  "attachment.dismiss": "Закрыть",
+
   // MessagesArea
   "checkpoint.revertTitle": "Вернуться к этой точке",
   "checkpoint.retryFromHere": "Повторить отсюда",

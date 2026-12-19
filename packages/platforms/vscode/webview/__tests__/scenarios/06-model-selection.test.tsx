@@ -55,6 +55,48 @@ async function setupWithProviders() {
   vi.mocked(postMessage).mockClear();
 }
 
+async function setupFreshSelection(options: {
+  workspaceModel?: string;
+  configModel?: string;
+  defaults?: Record<string, string>;
+}) {
+  renderApp();
+
+  const anthropic = createProvider("anthropic", {
+    "claude-4-opus": { id: "claude-4-opus", name: "Claude 4 Opus", limit: { context: 200000, output: 4096 } },
+    "claude-4-sonnet": { id: "claude-4-sonnet", name: "Claude 4 Sonnet", limit: { context: 200000, output: 4096 } },
+  });
+  const defaults = options.defaults ?? { general: "anthropic/claude-4-opus" };
+  const allProviders = createAllProvidersData(
+    ["anthropic"],
+    [
+      {
+        id: "anthropic",
+        name: "Anthropic",
+        models: {
+          "claude-4-opus": { id: "claude-4-opus", name: "Claude 4 Opus", limit: { context: 200000, output: 4096 } },
+          "claude-4-sonnet": {
+            id: "claude-4-sonnet",
+            name: "Claude 4 Sonnet",
+            limit: { context: 200000, output: 4096 },
+          },
+        },
+      },
+    ],
+    defaults,
+  );
+
+  await sendExtMessage({
+    type: "providers",
+    providers: [anthropic],
+    allProviders,
+    default: defaults,
+    ...(options.configModel === undefined ? {} : { configModel: options.configModel }),
+    ...(options.workspaceModel === undefined ? {} : { workspaceModel: options.workspaceModel }),
+  });
+  await sendExtMessage({ type: "activeSession", session: createSession({ id: "s1" }) });
+}
+
 // Model selection
 describe("モデル選択", () => {
   // Selected model name is shown on the button
@@ -251,5 +293,97 @@ describe("モデル選択", () => {
 
     expect(screen.getByText("No matching models")).toBeInTheDocument();
     expect(screen.queryByText("Claude 4 Sonnet")).not.toBeInTheDocument();
+  });
+
+  it("プロバイダー更新後もカタログにある現在のモデルを維持すること", async () => {
+    await setupWithProviders();
+    const user = userEvent.setup();
+
+    await user.click(screen.getByText("Claude 4 Opus"));
+    await user.click(screen.getByText("Claude 4 Sonnet"));
+    await sendExtMessage({
+      type: "providers",
+      providers: [
+        createProvider("anthropic", {
+          "claude-4-opus": {
+            id: "claude-4-opus",
+            name: "Claude 4 Opus",
+            limit: { context: 200000, output: 4096 },
+          },
+          "claude-4-sonnet": {
+            id: "claude-4-sonnet",
+            name: "Claude 4 Sonnet",
+            limit: { context: 200000, output: 4096 },
+          },
+        }),
+      ],
+      allProviders: createAllProvidersData(
+        ["anthropic"],
+        [
+          {
+            id: "anthropic",
+            name: "Anthropic",
+            models: {
+              "claude-4-opus": {
+                id: "claude-4-opus",
+                name: "Claude 4 Opus",
+                limit: { context: 200000, output: 4096 },
+              },
+              "claude-4-sonnet": {
+                id: "claude-4-sonnet",
+                name: "Claude 4 Sonnet",
+                limit: { context: 200000, output: 4096 },
+              },
+            },
+          },
+        ],
+        { general: "anthropic/claude-4-opus" },
+      ),
+      default: { general: "anthropic/claude-4-opus" },
+      workspaceModel: "anthropic/claude-4-opus",
+      configModel: "anthropic/claude-4-opus",
+    });
+
+    expect(screen.getByText("Claude 4 Sonnet")).toBeInTheDocument();
+  });
+
+  it("reload で現在値がない場合は workspaceModel を復元すること", async () => {
+    await setupFreshSelection({
+      workspaceModel: "anthropic/claude-4-sonnet",
+      configModel: "anthropic/claude-4-opus",
+    });
+
+    expect(screen.getByText("Claude 4 Sonnet")).toBeInTheDocument();
+  });
+
+  it("ホストが workspaceModel を省略した場合は configModel を通知なしで選ぶこと", async () => {
+    await setupFreshSelection({ configModel: "anthropic/claude-4-sonnet" });
+
+    expect(screen.getByText("Claude 4 Sonnet")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("カタログにない workspaceModel は configModel に通知なしでフォールバックすること", async () => {
+    await setupFreshSelection({
+      workspaceModel: "missing/workspace-model",
+      configModel: "anthropic/claude-4-sonnet",
+    });
+
+    expect(screen.getByText("Claude 4 Sonnet")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("古い workspaceModel と configModel が使えない場合は native default に通知なしで戻ること", async () => {
+    await setupFreshSelection({
+      workspaceModel: "missing/workspace-model",
+      configModel: "missing/config-model",
+      defaults: {
+        general: "missing/general-model",
+        code: "anthropic/claude-4-sonnet",
+      },
+    });
+
+    expect(screen.getByText("Claude 4 Sonnet")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

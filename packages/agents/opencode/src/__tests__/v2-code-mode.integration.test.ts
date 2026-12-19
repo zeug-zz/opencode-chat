@@ -64,7 +64,7 @@ type Manifest = {
   observedPrivateChildPid?: number;
   sourceCommit: string;
   sourceCommitMeaning: "inspected-release-tag";
-  clientPackage: "@opencode/client@2.1.0";
+  clientPackage: "@opencode/client@2.6.3";
   executablePath: string | null;
   executableSha256: string | null;
   fixtureRoot: string | null;
@@ -911,7 +911,7 @@ it.skipIf(!RUN_ENABLED)(
       expectedVersion: EXPECTED_VERSION,
       sourceCommit: SOURCE_COMMIT,
       sourceCommitMeaning: "inspected-release-tag",
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       executablePath: EXECUTABLE_INPUT && isAbsolute(EXECUTABLE_INPUT) ? resolve(EXECUTABLE_INPUT) : null,
       executableSha256: null,
       fixtureRoot: null,
@@ -2013,7 +2013,7 @@ it.skipIf(!RUN_ENABLED)(
     const result = JSON.parse(await readFile(evidencePath, "utf8")) as Manifest;
     expect(result.status).toBe("PASS");
     expect(result.sourceCommit).toBe(SOURCE_COMMIT);
-    expect(result.clientPackage).toBe("@opencode/client@2.1.0");
+    expect(result.clientPackage).toBe("@opencode/client@2.6.3");
     expect(result.executableSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(result.counts.apiRequests).toBeLessThanOrEqual(MAX_API_REQUESTS);
     expect(result.counts.modelRequests).toBeLessThanOrEqual(MAX_MODEL_REQUESTS);

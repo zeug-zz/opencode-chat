@@ -68,7 +68,7 @@ type Result = {
   status: "RUNNING" | "PASS" | "FAIL" | "BLOCKED";
   qualification: "CLI_IMPORT_EXPORT_NOT_TUI_GUI";
   expectedServer: "2.2.0";
-  clientPackage: "@opencode/client@2.1.0";
+  clientPackage: "@opencode/client@2.6.3";
   sourceCommit: string;
   sourceCommitMeaning: "inspected-release-tag";
   observationScope: "TEST_HARNESS_SOURCE_API_OBSERVER_ONLY";
@@ -628,7 +628,7 @@ it.skipIf(!RUN_ENABLED)(
       status: "RUNNING",
       qualification: "CLI_IMPORT_EXPORT_NOT_TUI_GUI",
       expectedServer: EXPECTED_VERSION,
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       sourceCommit: SOURCE_COMMIT,
       sourceCommitMeaning: "inspected-release-tag",
       observationScope: "TEST_HARNESS_SOURCE_API_OBSERVER_ONLY",
@@ -784,7 +784,7 @@ it.skipIf(!RUN_ENABLED)(
           "utf8",
         ),
       ) as { name?: unknown; version?: unknown };
-      checks.installedClientVersion = clientPackage.name === "@opencode/client" && clientPackage.version === "2.1.0";
+      checks.installedClientVersion = clientPackage.name === "@opencode/client" && clientPackage.version === "2.6.3";
       if (!checks.installedClientVersion) throw Object.assign(new Error(), { code: "client_version_mismatch" });
       environmentReplaced = true;
       for (const key of Object.keys(process.env)) delete process.env[key];
@@ -1241,7 +1241,7 @@ it.skipIf(!RUN_ENABLED)(
       isolationRoots: 2,
     });
     expect(persisted.executableSha256).toBe(EXPECTED_SHA256);
-    expect(persisted.clientPackage).toBe("@opencode/client@2.1.0");
+    expect(persisted.clientPackage).toBe("@opencode/client@2.6.3");
     expect(persisted.expectedServer).toBe("2.2.0");
     expect(persisted.observationScope).toBe("TEST_HARNESS_SOURCE_API_OBSERVER_ONLY");
     expect(Object.values(persisted.cleanup).every(Boolean)).toBe(true);

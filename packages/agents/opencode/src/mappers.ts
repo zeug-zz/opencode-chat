@@ -810,9 +810,19 @@ function mapV2QuestionForm(value: unknown): QuestionRequest | undefined {
   };
 }
 
-function mapV2EventWithState(value: unknown, state: V2EventMapperState): AgentEvent[] {
+function mapV2EventWithState(value: unknown, state: V2EventMapperState, workspaceDirectory?: string): AgentEvent[] {
   if (!isEventRecord(value) || typeof value.type !== "string" || !isEventRecord(value.data)) return [];
   const data = value.data;
+  if (value.type === "provider.updated" || value.type === "model.updated" || value.type === "agent.updated") {
+    const location = value.location;
+    if (
+      location !== undefined &&
+      (!isEventRecord(location) || typeof location.directory !== "string" || location.directory !== workspaceDirectory)
+    ) {
+      return [];
+    }
+    return [{ type: "catalog.changed", properties: {} }];
+  }
   if (value.type === "session.deleted") {
     if (!requireEventID(data.sessionID)) return [];
     clearAssistantEventState(state, data.sessionID);
@@ -1301,7 +1311,7 @@ function mapV2EventWithState(value: unknown, state: V2EventMapperState): AgentEv
 }
 
 /** Creates isolated minimal stream state for assistant headers and active text/reasoning parts. */
-export type V2EventMapper = ((value: unknown) => AgentEvent[]) & {
+export type V2EventMapper = ((value: unknown, workspaceDirectory?: string) => AgentEvent[]) & {
   hydrateQuestionForms(forms: readonly unknown[]): Extract<AgentEvent, { type: "question.asked" }>[];
   hydratePermissionRequests(requests: readonly unknown[]): Extract<AgentEvent, { type: "permission.asked" }>[];
   hydratePendingInteractions(
@@ -1322,7 +1332,8 @@ export function createV2EventMapper(): V2EventMapper {
     questionForms: new Map(),
     permissionRequests: new Map(),
   };
-  const mapper = ((value: unknown) => mapV2EventWithState(value, state)) as V2EventMapper;
+  const mapper = ((value: unknown, workspaceDirectory?: string) =>
+    mapV2EventWithState(value, state, workspaceDirectory)) as V2EventMapper;
   mapper.hydrateQuestionForms = (forms) => {
     const staged: QuestionRequest[] = [];
     const seen = new Set<string>();
@@ -1422,15 +1433,19 @@ export function createV2EventMapper(): V2EventMapper {
   return mapper;
 }
 
-export function mapV2Event(value: unknown): AgentEvent[] {
-  return mapV2EventWithState(value, {
-    activeAssistantHeaders: new Map(),
-    activeTextParts: new Map(),
-    activeReasoningParts: new Map(),
-    activeToolParts: new Map(),
-    questionForms: new Map(),
-    permissionRequests: new Map(),
-  });
+export function mapV2Event(value: unknown, workspaceDirectory?: string): AgentEvent[] {
+  return mapV2EventWithState(
+    value,
+    {
+      activeAssistantHeaders: new Map(),
+      activeTextParts: new Map(),
+      activeReasoningParts: new Map(),
+      activeToolParts: new Map(),
+      questionForms: new Map(),
+      permissionRequests: new Map(),
+    },
+    workspaceDirectory,
+  );
 }
 
 // ============================================================
@@ -1562,7 +1577,10 @@ function mapModelStatus(status: unknown, enabled: unknown): string {
 
 function mapModelCapabilities(
   value: unknown,
-): Pick<NonNullable<ProviderInfo["models"][string]>, "attachment" | "reasoning" | "temperature" | "tool_call"> {
+): Pick<
+  NonNullable<ProviderInfo["models"][string]>,
+  "attachment" | "inputModalities" | "reasoning" | "temperature" | "tool_call"
+> {
   const capabilities = requireCatalogRecord(value, "model.capabilities");
   if (
     !Array.isArray(capabilities.input) ||
@@ -1573,14 +1591,17 @@ function mapModelCapabilities(
   }
   const input = capabilities.input;
   const output = capabilities.output;
-  if (input.some((item) => typeof item !== "string") || output.some((item) => typeof item !== "string")) {
-    throw new Error("Invalid V2 model modality catalog field.");
-  }
+  const inputModalities = input.map((item): string => {
+    if (typeof item !== "string") throw new Error("Invalid V2 model modality catalog field.");
+    return item;
+  });
+  if (output.some((item) => typeof item !== "string")) throw new Error("Invalid V2 model modality catalog field.");
   if (capabilities.temperature !== undefined && typeof capabilities.temperature !== "boolean") {
     throw new Error("Invalid V2 model temperature capability catalog field.");
   }
   return {
     attachment: input.some((item) => item !== "text"),
+    inputModalities,
     reasoning: output.includes("reasoning"),
     tool_call: capabilities.tools,
     ...(typeof capabilities.temperature === "boolean" ? { temperature: capabilities.temperature } : {}),

@@ -46,7 +46,7 @@ type Manifest = {
   sourceCommitMeaning: "inspected-release-tag";
   executableSha256: string | null;
   executablePath: string | null;
-  clientPackage: "@opencode/client@2.1.0";
+  clientPackage: "@opencode/client@2.6.3";
   checks: Record<string, boolean>;
   counts: { apiRequests: number; modelRequests: number; sessions: number };
   apiOperations: Record<string, number>;
@@ -1774,7 +1774,7 @@ it.skipIf(!RUN_ENABLED)(
       sourceCommitMeaning: "inspected-release-tag",
       executableSha256: null,
       executablePath: EXECUTABLE_INPUT && isAbsolute(EXECUTABLE_INPUT) ? resolve(EXECUTABLE_INPUT) : null,
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       checks,
       counts: { apiRequests: 0, modelRequests: 0, sessions: 0 },
       apiOperations: {},
@@ -2778,7 +2778,7 @@ it.skipIf(!RUN_ENABLED)(
     expect(persisted.status).toBe("PASS");
     expect(persisted.sourceCommit).toBe("bb25a2f4a3f3f04d7c344bec0c0574ea3510b3b1");
     expect(persisted.sourceCommitMeaning).toBe("inspected-release-tag");
-    expect(persisted.clientPackage).toBe("@opencode/client@2.1.0");
+    expect(persisted.clientPackage).toBe("@opencode/client@2.6.3");
     expect(persisted.executableSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(persisted.counts.apiRequests).toBeLessThanOrEqual(MAX_API_REQUESTS);
     expect(persisted.counts.modelRequests).toBeLessThanOrEqual(MAX_MODEL_REQUESTS);

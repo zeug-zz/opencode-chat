@@ -249,6 +249,10 @@ export type ChatMessageWithParts = {
 
 export type AgentEvent =
   | {
+      type: "catalog.changed";
+      properties: Record<string, never>;
+    }
+  | {
       type: "server.connected";
       properties: Record<string, never>;
     }
@@ -448,6 +452,13 @@ export type FileAttachment = {
   fileName: string;
 };
 
+export type ExtractedAttachment = {
+  name: string;
+  text: string;
+};
+
+export type AttachmentReadFailureReason = "cannot-read" | "no-text" | "too-large" | "too-long" | "timeout";
+
 // ============================================================
 // File Diff
 // ============================================================
@@ -494,6 +505,8 @@ export type ModelInfo = {
   name: string;
   release_date?: string;
   attachment?: boolean;
+  /** Native input modalities advertised by the OpenCode model catalog. */
+  inputModalities?: string[];
   reasoning?: boolean;
   temperature?: boolean;
   tool_call?: boolean;
@@ -672,6 +685,8 @@ export type SendMessageOptions = {
    */
   effort?: ModelVariantRef;
   files?: FileAttachment[];
+  /** Host-extracted documents preserved as native inline text file parts. */
+  extractedAttachments?: readonly ExtractedAttachment[];
   agent?: string;
   primaryAgent?: string;
   skill?: string;

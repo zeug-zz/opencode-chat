@@ -24,6 +24,7 @@ export type {
 export {
   APPROVED_HINDSIGHT_PACKAGE,
   readEffectiveOpenCodeConfiguration,
+  readGlobalConfigModel,
   readHindsightPackageMetadata,
   resolveHindsightPlugin,
 } from "./hindsight-plugin-resolver";
@@ -42,7 +43,7 @@ export type {
 export * from "./mappers";
 export type { McpInventory, McpTransport } from "./mcp-inventory";
 export { resolveMcpInventory } from "./mcp-inventory";
-export { buildMcpOverlay } from "./mcp-overlay";
+export { buildMcpOverlay, buildSelectedMcpToolPatterns } from "./mcp-overlay";
 export type {
   HindsightDetectionInput,
   MemoryDetectionContext,

@@ -4,7 +4,42 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AllProvidersData } from "../vscode-api";
 import { getPersistedState, postMessage, setPersistedState } from "../vscode-api";
 
-type SelectedModel = { providerID: string; modelID: string };
+export type SelectedModel = { providerID: string; modelID: string };
+
+function parseModelSelection(value: string | undefined): SelectedModel | null {
+  if (value === undefined) return null;
+  const separator = value.indexOf("/");
+  if (separator <= 0 || separator === value.length - 1) return null;
+  return { providerID: value.slice(0, separator), modelID: value.slice(separator + 1) };
+}
+
+function isAvailableModel(
+  selection: SelectedModel | null,
+  providers: readonly ProviderInfo[],
+): selection is SelectedModel {
+  if (!selection) return false;
+  const provider = providers.find((candidate) => candidate.id === selection.providerID);
+  return provider !== undefined && Object.hasOwn(provider.models, selection.modelID);
+}
+
+/** Resolves a selection using only candidates present in the current provider catalog. */
+export function resolveAvailableModelSelection(
+  current: SelectedModel | null,
+  workspaceModel: string | undefined,
+  configModel: string | undefined,
+  defaults: Readonly<Record<string, string>>,
+  providers: readonly ProviderInfo[],
+): SelectedModel | null {
+  const candidates = [
+    current,
+    parseModelSelection(workspaceModel),
+    parseModelSelection(configModel),
+    parseModelSelection(defaults.general),
+    parseModelSelection(defaults.code),
+    parseModelSelection(Object.values(defaults)[0]),
+  ];
+  return candidates.find((candidate) => isAvailableModel(candidate, providers)) ?? null;
+}
 
 /**
  * Webview provider/model state.

@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { discoverNonoProfiles } from "./nono-resolver";
+import { discoverNonoProfiles, type NonoProfileDiscovery } from "./nono-resolver";
 
 export const NONO_PROFILE_CONFIGURATION = "opencode-chat";
 export const NONO_PROFILE_SETTING = "nono.profile";
@@ -12,8 +12,13 @@ export function readSelectedNonoProfile(scope?: vscode.ConfigurationScope): stri
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-export async function selectNonoProfile(scope: vscode.ConfigurationScope): Promise<void> {
-  const profiles = await discoverNonoProfiles();
+export async function selectNonoProfile(
+  scope: vscode.ConfigurationScope,
+  reportDiagnostic?: (diagnostic: NonNullable<NonoProfileDiscovery["diagnostic"]>) => void,
+): Promise<void> {
+  const discovery = await discoverNonoProfiles();
+  if (discovery.diagnostic) reportDiagnostic?.(discovery.diagnostic);
+  const { profiles } = discovery;
   const selected = await vscode.window.showQuickPick(
     [
       { label: vscode.l10n.t("None"), value: CLEAR_PROFILE },

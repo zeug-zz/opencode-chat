@@ -96,6 +96,54 @@ describe("Hindsight companion integration", () => {
     });
   });
 
+  it.each([
+    [
+      "both retention settings disabled",
+      { enabled: false, requireConfirmation: true, automaticSessionRetention: false },
+      false,
+      false,
+    ],
+    [
+      "explicit retention disabled",
+      { enabled: false, requireConfirmation: true, automaticSessionRetention: true },
+      false,
+      true,
+    ],
+    [
+      "automatic retention disabled",
+      { enabled: true, requireConfirmation: true, automaticSessionRetention: false },
+      true,
+      false,
+    ],
+  ] as const)(
+    "keeps recall available when %s",
+    (_label, retentionPolicy, explicitRetentionEnabled, automaticRetentionEnabled) => {
+      const result = buildHindsightCompanionIntegration(status("available"), allTools, resolution, retentionPolicy);
+
+      expect(result.integration?.toolPatterns).toEqual(HINDSIGHT_RECALL_TOOL_IDS);
+      expect(result.integration?.toolPatterns).not.toContain(HINDSIGHT_RETENTION_TOOL_ID);
+      expect(result.integration?.retentionPermission).toEqual(
+        explicitRetentionEnabled ? { [HINDSIGHT_RETENTION_TOOL_ID]: "ask" } : undefined,
+      );
+      expect(result.integration?.automaticSessionRetention).toBe(automaticRetentionEnabled);
+      expect(result.integration?.environment).toEqual(
+        automaticRetentionEnabled ? {} : { HINDSIGHT_DISABLE_HOOKS: "1" },
+      );
+    },
+  );
+
+  it("withholds recall when any exact recall inventory entry is absent", () => {
+    const result = buildIntegration(
+      status("available"),
+      ["hindsight_search_knowledge_pages", "hindsight_list_knowledge_pages", "hindsight_reflect"],
+      resolution,
+      { enabled: false, requireConfirmation: true, automaticSessionRetention: false },
+      "vscode",
+    );
+
+    expect(result.integration).toBeUndefined();
+  });
+
   it("maps partial capability status conservatively and excludes writes/admin tools", () => {
     const result = buildHindsightCompanionIntegration(
       status("partial", { retain: true, recall: true, reflect: false }),

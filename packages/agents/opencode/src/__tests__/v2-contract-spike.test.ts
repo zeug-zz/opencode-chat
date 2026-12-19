@@ -207,9 +207,9 @@ describe("disposable authenticated V2 contract spike", () => {
   });
 
   it("accepts only the exact approved Promise-client package identity", () => {
-    expect(isExpectedClientPackage({ name: "@opencode/client", version: "2.1.0" })).toBe(true);
+    expect(isExpectedClientPackage({ name: "@opencode/client", version: "2.6.3" })).toBe(true);
     expect(isExpectedClientPackage({ name: "@opencode/client", version: "2.1.2" })).toBe(false);
-    expect(isExpectedClientPackage({ name: "@other/client", version: "2.1.0" })).toBe(false);
+    expect(isExpectedClientPackage({ name: "@other/client", version: "2.6.3" })).toBe(false);
     expect(isExpectedClientPackage(null)).toBe(false);
     expect(isExpectedClientPackage([])).toBe(false);
     expect(isExpectedClientPackage({ name: "@opencode/client" })).toBe(false);

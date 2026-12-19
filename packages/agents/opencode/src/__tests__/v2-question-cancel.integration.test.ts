@@ -178,7 +178,7 @@ function isStrictPass(value: unknown): boolean {
     value.sourceCommitMeaning === "inspected-release-tag" &&
     value.expectedVersion === version &&
     value.observedVersion === version &&
-    value.clientPackage === "@opencode/client@2.1.0" &&
+    value.clientPackage === "@opencode/client@2.6.3" &&
     typeof value.executablePath === "string" &&
     value.executablePath.length > 0 &&
     value.executableSha256 === executableHash &&
@@ -543,7 +543,7 @@ describe("v2 pending question Stop fixture contract", () => {
       sourceCommitMeaning: "inspected-release-tag",
       expectedVersion: version,
       observedVersion: version,
-      clientPackage: "@opencode/client@2.1.0",
+      clientPackage: "@opencode/client@2.6.3",
       executablePath: "/fixture/opencode",
       executableSha256: executableHash,
       ownedPID: 42,
@@ -746,7 +746,7 @@ describe("v2 pending question Stop fixture contract", () => {
         await readFile(resolve(root, "packages/agents/opencode/node_modules/@opencode/client/package.json"), "utf8"),
       );
       checks.clientMetadataPinned =
-        record(clientPackage) && clientPackage.name === "@opencode/client" && clientPackage.version === "2.1.0";
+        record(clientPackage) && clientPackage.name === "@opencode/client" && clientPackage.version === "2.6.3";
       if (record(clientPackage) && typeof clientPackage.name === "string" && typeof clientPackage.version === "string")
         manifest.clientPackage = `${clientPackage.name}@${clientPackage.version}`;
       if (!checks.clientMetadataPinned) throw Object.assign(new Error(), { code: "client_metadata_mismatch" });

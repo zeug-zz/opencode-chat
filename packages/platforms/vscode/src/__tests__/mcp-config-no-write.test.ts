@@ -195,7 +195,11 @@ describe("Chat MCP config ownership", () => {
           _viewType: string,
           provider: { resolveWebviewView: (view: unknown, context: unknown, token: unknown) => void },
         ) => {
-          provider.resolveWebviewView({ webview: webview.webview }, {}, { isCancellationRequested: false });
+          provider.resolveWebviewView(
+            { webview: webview.webview, onDidDispose: vi.fn(() => ({ dispose: vi.fn() })) },
+            {},
+            { isCancellationRequested: false },
+          );
           return { dispose: vi.fn() } as never;
         }) as never);
 

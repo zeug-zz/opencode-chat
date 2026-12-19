@@ -86,7 +86,7 @@ Scribe works without any of these; each is external tooling detected at runtime.
 
 ### Requirements
 
-- [OpenCode](https://github.com/anomalyco/opencode) stable V2, version `>=2.1.3` and `<3.0.0` (V1, earlier versions, prereleases, and OpenCode 3.x are unsupported). This is a production eligibility range, not a qualification claim for every future release; Scribe still verifies its authenticated child process, endpoint, version, location, and response contracts fail closed.
+- [OpenCode](https://github.com/anomalyco/opencode) stable V2, version `>=2.5.0` and `<3.0.0` (V1, earlier versions, prereleases, and OpenCode 3.x are unsupported). This is a production eligibility range, not a qualification claim for every future release; Scribe still verifies its authenticated child process, endpoint, version, location, and response contracts fail closed.
 - LLM provider authentication configured in OpenCode
 - Optional integrations, detected at runtime:
   - **Sandbox** — [nono](https://github.com/nolabs-ai/nono), external sandbox for enabled Chat sandboxing
@@ -97,7 +97,7 @@ Provider authentication remains configured in OpenCode; do not copy or share cre
 
 #### Recommended MCP research tools
 
-Optional research tooling, enabled per server in the Chat Gear panel; the extension does not install, configure, or require any of it.
+Optional MCP tooling, enabled per server in the Chat Gear panel; ticking a server makes its tools callable by Chat and Write after an automatic restart when idle. The extension does not install, configure, or require any of it.
 
 - [context-mode](https://github.com/mksglu/context-mode) — context-window optimization with sandboxed tool output, indexed search, and session continuity
 - [Firecrawl](https://github.com/firecrawl/firecrawl-mcp-server) — web search, scraping, crawling, and multi-source research

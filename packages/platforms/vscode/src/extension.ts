@@ -24,6 +24,7 @@ import type {
 import * as vscode from "vscode";
 import { type BundledResource, loadBundledResearchResources } from "./bundled-research-resources";
 import { VscodeChatMcpPrefsStore } from "./chat-mcp-prefs";
+import { VscodeChatModelPrefsStore } from "./chat-model-prefs";
 import { ChatSandboxController } from "./chat-sandbox-controller";
 import {
   buildChatSandboxFilesystemPolicy,
@@ -193,11 +194,17 @@ function diagnosticPreflight(value: unknown): string {
     case "missing-executable":
     case "non-executable":
     case "preflight-failed":
+    case "preflight-output-limit":
     case "preflight-unsupported":
       return value;
     default:
       return "unknown";
   }
+}
+
+function logNonoProfileDiscoveryDiagnostic(sink: HostDiagnosticSink | undefined, diagnostic: unknown): void {
+  if (diagnostic === undefined) return;
+  emitHostDiagnostic(sink, "warn", `[OpenCode] nono profile discovery preflight=${diagnosticPreflight(diagnostic)}`);
 }
 
 function diagnosticProfile(value: unknown, sandboxEnabled: boolean): string {
@@ -387,6 +394,7 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
   const workspaceUri = vscode.Uri.file(workspaceFolder);
   const memoryRetentionSettings = DEFAULT_MEMORY_RETENTION_SETTINGS;
   const chatMcpPrefs = new VscodeChatMcpPrefsStore(context.workspaceState);
+  const chatModelPrefs = new VscodeChatModelPrefsStore(context.workspaceState);
   const sandboxSettings = resolveChatSandboxSettings(workspaceUri);
   const storedNonoProfile = readSelectedNonoProfile(workspaceUri);
   let selectedNonoProfile = storedNonoProfile;
@@ -396,7 +404,9 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
     !storedNonoProfile &&
     (process.platform === "darwin" || process.platform === "linux")
   ) {
-    initialCustomProfiles = await discoverNonoProfiles();
+    const profileDiscovery = await discoverNonoProfiles();
+    initialCustomProfiles = profileDiscovery.profiles;
+    logNonoProfileDiscoveryDiagnostic(hostDiagnosticSink, profileDiscovery.diagnostic);
   }
   let selectedLaunchResolution: NonoResolution = await resolveNonoBackend(sandboxSettings.enabled, {
     selectedProfile: selectedNonoProfile,
@@ -453,8 +463,7 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
   // inventory verification below is the gate that activates lifecycle
   // retention on the final launch.
   let activeHindsightCompanionIntegration: OpenCodeLaunchConfiguration["hindsightCompanionIntegration"] =
-    hindsightResolution &&
-    (memoryRetentionSettings.policy.automaticSessionRetention || memoryRetentionSettings.policy.enabled)
+    hindsightResolution
       ? {
           ...hindsightResolution,
           toolPatterns: [] as const,
@@ -466,10 +475,11 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
   let initialMcpTransport: OpenCodeLaunchConfiguration["mcpTransport"] = {};
   let inventoryError: McpInventoryError | undefined;
   let chatMcpLocked: readonly string[] = [];
+  let currentChatMcpPrefs = chatMcpPrefs.read();
   try {
     const inventory = resolveMcpInventory(openCodePaths.config, workspaceFolder);
     chatMcpLocked = inventory.locked;
-    initialMcpOverlay = buildMcpOverlay(inventory, chatMcpPrefs.read());
+    initialMcpOverlay = buildMcpOverlay(inventory, currentChatMcpPrefs);
     initialMcpTransport = Object.fromEntries(
       Object.entries(inventory.servers).map(([name, server]) => [name, server.transport]),
     );
@@ -543,6 +553,7 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
         : {}),
       mcpOverlay: { mcp: mcpOverlay.mcp },
       mcpTransport,
+      mcpPrefs: currentChatMcpPrefs,
       ...(Object.keys(guidanceOverlay).length ? { guidanceOverlay } : {}),
       memoryRetentionPolicy: memoryRetentionSettings.policy,
       ...(selectedLaunchResolution.backend === "nono" &&
@@ -920,13 +931,18 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
   };
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("opencode-chat.selectNonoProfile", () => selectNonoProfile(workspaceUri)),
+    vscode.commands.registerCommand("opencode-chat.selectNonoProfile", () =>
+      selectNonoProfile(workspaceUri, (diagnostic) =>
+        logNonoProfileDiscoveryDiagnostic(hostDiagnosticSink, diagnostic),
+      ),
+    ),
   );
 
   let panelUpdateInProgress = false;
   let lastResolvedKey = resolvedSettingsKey(sandboxSettings);
   chatViewProvider = new ChatViewProvider(context.extensionUri, agent, platformServices, {
     chatMcpPrefs,
+    chatModelPrefs,
     chatMcpLocked: () => chatMcpLocked,
     memoryProviderStatus,
     memoryRetentionStatus,
@@ -950,6 +966,14 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
     },
     onAgentUnavailable: () => {
       void restrictedReviewHolder?.invalidate();
+    },
+    onCatalogRetryOpportunity: () => {
+      void restrictedReviewHolder?.retryAfterCatalog();
+    },
+    onChatMcpPrefsChanged: async () => {
+      // MCP preference changes do not alter VS Code configuration; use the
+      // controller so any concurrent panel transition remains serialized.
+      await sandboxController?.update(resolveChatSandboxSettings(workspaceUri));
     },
     bundledResources: bundledResourceMetadata,
     bundledCommandNames: bundledCommands.map((resource) => resource.name),
@@ -979,6 +1003,7 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
       }
     },
   });
+  context.subscriptions.push(new vscode.Disposable(() => chatViewProvider?.dispose()));
   // The initial connection predates holder construction; bind it once now.
   if (agentAvailable) void restrictedReviewHolder.rebind();
   sandboxController = new ChatSandboxController<ChatSandboxStatus>({
@@ -999,16 +1024,18 @@ async function initializeChat(context: vscode.ExtensionContext): Promise<ChatVie
       selectedLaunchBackend = selectedLaunchResolution.backend;
       let mcpOverlay: ReturnType<typeof buildMcpOverlay>;
       let mcpTransport: OpenCodeLaunchConfiguration["mcpTransport"];
+      const mcpPrefs = chatMcpPrefs.read();
       try {
         const inventory = resolveMcpInventory(openCodePaths.config, workspaceFolder);
         chatMcpLocked = inventory.locked;
-        mcpOverlay = buildMcpOverlay(inventory, chatMcpPrefs.read());
+        mcpOverlay = buildMcpOverlay(inventory, mcpPrefs);
         mcpTransport = Object.fromEntries(
           Object.entries(inventory.servers).map(([name, server]) => [name, server.transport]),
         );
       } catch {
         throw new McpInventoryError();
       }
+      currentChatMcpPrefs = mcpPrefs;
       const launchIntegration = activeHindsightCompanionIntegration;
       agent.updateLaunchConfiguration(createLaunchConfiguration(resolved, mcpOverlay, mcpTransport, launchIntegration));
       await connectAgent(resolved.enabled, "settings");

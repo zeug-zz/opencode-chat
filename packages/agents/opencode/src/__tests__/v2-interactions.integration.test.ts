@@ -518,7 +518,7 @@ it("maps first-scenario permission/question round-trip through the native privat
       await readFile(resolve(root, "packages/agents/opencode/node_modules/@opencode/client/package.json"), "utf8"),
     );
     checks.clientPackageMetadataIsPinned =
-      isRecord(clientMetadata) && clientMetadata.name === "@opencode/client" && clientMetadata.version === "2.1.0";
+      isRecord(clientMetadata) && clientMetadata.name === "@opencode/client" && clientMetadata.version === "2.6.3";
     if (
       isRecord(clientMetadata) &&
       typeof clientMetadata.name === "string" &&

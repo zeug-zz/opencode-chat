@@ -4,7 +4,7 @@ import type { EventEmitter } from "node:events";
 const STARTUP_TIMEOUT_MS = 10_000;
 const MAX_STARTUP_OUTPUT_BYTES = 16 * 1024;
 const MAX_READINESS_BODY_BYTES = 32 * 1024;
-const MINIMUM_STABLE_V2_VERSION = "2.1.3";
+const MINIMUM_STABLE_V2_VERSION = "2.5.0";
 
 type ChildLike = Pick<ChildProcess, "pid" | "stdout" | "stderr" | "exitCode" | "signalCode" | "once" | "kill"> &
   EventEmitter;
@@ -56,7 +56,7 @@ function versionMismatchHint(
   versionPolicy?: "stable-v2-forward",
 ): string {
   if (code === "version-mismatch" && versionPolicy === "stable-v2-forward") {
-    return " Scribe requires stable OpenCode V2 >=2.1.3 and <3.0.0; update OpenCode or Scribe.";
+    return ` Scribe requires stable OpenCode V2 >=${MINIMUM_STABLE_V2_VERSION} and <3.0.0; update OpenCode or Scribe.`;
   }
   if (code !== "version-mismatch" || !requiredVersion || !/^\d+\.\d+\.\d+$/.test(requiredVersion)) return "";
   return ` Scribe requires OpenCode ${requiredVersion}; install that version or update Scribe.`;
@@ -384,7 +384,7 @@ export async function startPrivateV2Server(options: PrivateV2ServerOptions): Pro
         }
         const versionIsEligible =
           options.versionPolicy === "stable-v2-forward"
-            ? isEligibleStableV2Version(info.version, options.expectedVersion)
+            ? isEligibleStableV2Version(info.version, MINIMUM_STABLE_V2_VERSION)
             : info.version === options.expectedVersion;
         if (!versionIsEligible)
           throw new PrivateV2ServerError("version-mismatch", options.expectedVersion, options.versionPolicy);

@@ -27,7 +27,13 @@ export type RestrictedReviewHolderOptions = Readonly<{
   onChange?: (snapshot: RestrictedReviewHolderSnapshot) => void;
   report?: (
     stage: "provider" | "adapter",
-    outcome: "ready" | "missing-model" | "provider-unavailable" | "readiness-rejected" | "af-unavailable",
+    outcome:
+      | "ready"
+      | "missing-model"
+      | "retry-after-catalog"
+      | "provider-unavailable"
+      | "readiness-rejected"
+      | "af-unavailable",
     elapsedMs?: number,
   ) => void;
   now?: () => number;
@@ -62,6 +68,8 @@ export class RestrictedReviewHolder {
   private binding: RestrictedReviewBinding | undefined;
   private cleanup: Promise<void> = Promise.resolve();
   private readonly now: () => number;
+  private missingModelRetryArmed = false;
+  private missingModelRetryUsed = false;
 
   constructor(private readonly options: RestrictedReviewHolderOptions) {
     this.now = createReasoningDiagnosticClock(options.now);
@@ -108,6 +116,7 @@ export class RestrictedReviewHolder {
         resolution.reason === "model-unavailable" || resolution.reason === "model-invalid"
           ? "missing-model"
           : "provider-unavailable";
+      if (outcome === "missing-model" && !this.missingModelRetryUsed) this.missingModelRetryArmed = true;
       this.report("provider", outcome, providerStartedAt);
       this.report("adapter", outcome, providerStartedAt);
       this.publish(unavailable(resolution.reason));
@@ -166,9 +175,19 @@ export class RestrictedReviewHolder {
     this.publish(this.options.afRuntime.state === "available" ? AVAILABLE_RUNTIME : this.options.afRuntime);
   }
 
+  /** Consume the single retry opportunity after the first catalog signal or populated refresh. */
+  async retryAfterCatalog(): Promise<void> {
+    if (!this.missingModelRetryArmed || this.missingModelRetryUsed) return;
+    this.missingModelRetryArmed = false;
+    this.missingModelRetryUsed = true;
+    this.report("provider", "retry-after-catalog");
+    await this.rebind();
+  }
+
   /** Invalidate the active generation before server stop/failure or teardown. */
   invalidate(reason = "server-unavailable", publish = true): Promise<void> {
     this.revision += 1;
+    this.missingModelRetryArmed = false;
     this.cancelWork();
     const cleanup = this.clearCurrent();
     if (publish) this.publish(unavailable(reason));
@@ -202,7 +221,13 @@ export class RestrictedReviewHolder {
 
   private report(
     stage: "provider" | "adapter",
-    outcome: "ready" | "missing-model" | "provider-unavailable" | "readiness-rejected" | "af-unavailable",
+    outcome:
+      | "ready"
+      | "missing-model"
+      | "retry-after-catalog"
+      | "provider-unavailable"
+      | "readiness-rejected"
+      | "af-unavailable",
     startedAt?: number,
   ): void {
     try {
